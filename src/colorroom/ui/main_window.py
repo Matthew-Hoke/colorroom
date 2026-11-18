@@ -60,6 +60,7 @@ from .palette_panel import PalettePanel
 from .project_tab import ProjectPage
 from .studio import StudioPage
 from .tasks import Task
+from .vectorize_dialog import VectorizeDialog
 from . import theme
 from .widgets import (
     BrandMark,
@@ -111,6 +112,7 @@ class MainWindow(QMainWindow):
 
         # --- state ---------------------------------------------------------------------
         self.index: Optional[ColorIndex] = None
+        self.vectorize_dialog: Optional[VectorizeDialog] = None
         self.loaded: Optional[LoadedImage] = None
         self.palette: Optional[palettes.Palette] = None
         self.stem = "colorroom"
@@ -209,6 +211,10 @@ class MainWindow(QMainWindow):
         self.fit_button.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         self.fit_button.setToolTip("Show the whole image again. Scroll to zoom, drag to move, double-click to fit.")
         self.fit_button.setEnabled(False)
+        self.vector_button = QPushButton("To vector…")
+        self.vector_button.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        self.vector_button.setToolTip("Trace this image into clean shapes and save SVG or PDF for Illustrator (Ctrl+Shift+T)")
+        self.source_panel.header.addWidget(self.vector_button, 0, Qt.AlignmentFlag.AlignTop)
         self.source_panel.header.addWidget(self.fit_button, 0, Qt.AlignmentFlag.AlignTop)
         self.source_panel.header.addWidget(self.highlight_button, 0, Qt.AlignmentFlag.AlignTop)
         self.source_panel.header.addWidget(self.pick_button, 0, Qt.AlignmentFlag.AlignTop)
@@ -361,6 +367,7 @@ class MainWindow(QMainWindow):
             QShortcut(QKeySequence(key), self).activated.connect(lambda s=step: self.step_page(s))
         self.highlight_button.toggled.connect(self.set_highlighting)
         self.fit_button.clicked.connect(self.image_view.reset_zoom)
+        self.vector_button.clicked.connect(lambda: self.open_vectorize())
         self.image_view.zoomChanged.connect(self._zoom_changed)
         self.tab_bar.currentChanged.connect(self.show_tab)
         self.add_selected_button.clicked.connect(self.add_selected_to_studio)
@@ -442,6 +449,8 @@ class MainWindow(QMainWindow):
             self.export_actions.append(item)
         self.export_csv_action = action("Export &All Colors as CSV…", self.export_csv, "Ctrl+Shift+E")
         file_menu.addAction(self.export_csv_action)
+        self.vectorize_action = action("Trace Image to &Vector (SVG, PDF)…", self.open_vectorize, "Ctrl+Shift+T")
+        file_menu.addAction(self.vectorize_action)
         file_menu.addSeparator()
         file_menu.addAction(action("E&xit", self.close, "Ctrl+Q"))
 
@@ -1002,12 +1011,14 @@ class MainWindow(QMainWindow):
             self.clear_filters_button,
             self.export_csv_button,
             self.highlight_button,
+            self.vector_button,
         ):
             widget.setEnabled(ready)
         self.add_selected_button.setEnabled(ready and bool(self.table.selected_rows()))
         self.palette_panel.set_ready(ready)
         for item in (
             self.export_csv_action,
+            self.vectorize_action,
             self.pick_action,
             self.clear_picks_action,
             self.clear_filters_action,
@@ -1195,6 +1206,27 @@ class MainWindow(QMainWindow):
     def copy_palette(self) -> None:
         if self.palette is not None and self.palette.entries:
             self.copy_text(palette_text(self.palette.colors), "Palette copied")
+
+    def open_vectorize(self) -> Optional[VectorizeDialog]:
+        """Trace the image on screen into vector shapes (SVG or PDF) in a window of its own."""
+        if self.index is None:
+            return None
+        colors = list(self.palette.colors) if self.palette is not None else []
+        source = self.loaded.path if self.loaded is not None else ""
+        dialog = VectorizeDialog(self.index.rgba, self.stem, colors, self._last_dir, self, source=source)
+        dialog.notify.connect(self.notify)
+        dialog.finished.connect(lambda _result: self._vectorize_closed(dialog))
+        self.vectorize_dialog = dialog
+        dialog.show()
+        return dialog
+
+    def _vectorize_closed(self, dialog: VectorizeDialog) -> None:
+        if dialog.saved_path is not None:
+            self._last_dir = dialog.last_dir
+            self.message(f"Vector saved: {dialog.saved_path}")
+        dialog.deleteLater()
+        if getattr(self, "vectorize_dialog", None) is dialog:
+            self.vectorize_dialog = None
 
     def export_palette(self, kind: str = "css") -> None:
         if self.palette is None or not self.palette.entries:

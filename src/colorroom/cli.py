@@ -5,6 +5,7 @@ Examples:
     python -m colorroom analyze photo.jpg --palette triadic --pick "#B47A3C"
     python -m colorroom analyze photo.jpg -n 8 --export palette.ase --csv all-colors.csv
     python -m colorroom analyze photo.jpg --json
+    python -m colorroom vectorize logo.png -o logo.svg --colors 3 --no-background
 """
 
 from __future__ import annotations
@@ -37,7 +38,41 @@ def build_parser() -> argparse.ArgumentParser:
     analyze.add_argument("--csv", metavar="FILE", help="Write every distinct color to a CSV file.")
     analyze.add_argument("--export", metavar="FILE", help="Save the palette (.css, .json, .ase, .gpl, .png or .txt).")
     analyze.add_argument("--json", action="store_true", help="Print the result as JSON.")
+
+    trace = commands.add_parser("vectorize", help="Trace an image (a logo, flat artwork) into an SVG or PDF.")
+    trace.add_argument("image", help='Image file, or "sample" for the built-in sample image.')
+    trace.add_argument("-o", "--output", required=True, metavar="FILE", help="Where to save: .svg or .pdf.")
+    trace.add_argument("-n", "--colors", type=int, default=4, help="How many colors to find, background included (default 4).")
+    trace.add_argument("--use", action="append", default=[], metavar="HEX", help="Use exactly these colors; repeat for more.")
+    trace.add_argument("--detail", type=float, default=0.6, help="0 = simple shapes, 1 = follow every pixel (default 0.6).")
+    trace.add_argument("--smoothness", type=float, default=0.5, help="0 = sharp corners, 1 = smooth bends (default 0.5).")
+    trace.add_argument("--speckle", type=int, default=16, help="Leave out shapes smaller than this many pixels (default 16).")
+    trace.add_argument("--no-background", action="store_true", help="Leave out the background color.")
+    trace.add_argument("--frame", type=int, default=0, help="Frame or page to read (0 = first).")
     return parser
+
+
+def vectorize_command(arguments: argparse.Namespace) -> int:
+    from .core import vectorize
+
+    if arguments.image == "sample":
+        name, rgba = SAMPLE_NAME, sample_image()
+    else:
+        loaded = load_image(arguments.image, frame=arguments.frame)
+        name, rgba = loaded.name, loaded.rgba
+    settings = vectorize.TraceSettings(
+        count=arguments.colors,
+        colors=tuple(arguments.use) or None,
+        detail=arguments.detail,
+        smoothness=arguments.smoothness,
+        speckle=arguments.speckle,
+        drop_background=arguments.no_background,
+    )
+    art = vectorize.trace(rgba, settings)
+    target = vectorize.save_vector(art, arguments.output, name)
+    print(f"{name}: {len(art.layers)} colors, {art.shape_count:,} shapes -> {target}")
+    print("  " + "  ".join(art.colors))
+    return 0
 
 
 def analyze(arguments: argparse.Namespace) -> int:
@@ -103,6 +138,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")  # safe output on Windows consoles
     arguments = build_parser().parse_args(argv)
     try:
+        if arguments.command == "vectorize":
+            return vectorize_command(arguments)
         return analyze(arguments)
     except ImageError as error:
         print(f"Error: {error}", file=sys.stderr)

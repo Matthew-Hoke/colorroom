@@ -14,3 +14,10 @@ MASTER_PLAN.md
 REVIEW.md
 # The user's own test files for the Photoshop, Illustrator and InDesign round trip.
 test-kit/
+# Claude Design preset export (reference for Plan W; third-party, not published).
+design-presets/
+# Agent records exported from the 2026-11 thread (internal).
+agents-export/
+# Local planning notes and the exported agent records (internal, not published).
+PLAN_W_UI.md
+agents-export/

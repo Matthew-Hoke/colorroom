@@ -4,7 +4,7 @@ Colorroom's main job: **open your own design file, try palettes on it, and get t
 back with the new colors on its real layers, ready to edit.** This page says what works today,
 what does not yet, and what comes next. It is updated with every release.
 
-## What works in 3.0
+## What works in 3.1
 
 | Your file | What you get back | How |
 |---|---|---|
@@ -17,6 +17,9 @@ what does not yet, and what comes next. It is updated with every release.
 
 Your original file is never changed: the result is saved beside it as `name - Colorroom`.
 Everything runs on your computer.
+
+New in 3.1: **Trace to vector** turns a logo or other flat artwork (any image Colorroom opens)
+into clean SVG or PDF shapes, one per color, that open in Illustrator as editable paths.
 
 ## Known limits
 
@@ -45,5 +48,7 @@ Everything runs on your computer.
 4. **Smoother recoloring of shaded artwork** (pencil, gradients) by keeping the order and spacing
    of shades.
 5. **Options A, B, C**: try several versions of the same file and compare them side by side.
-6. **Figma**: a plugin that changes fills, strokes and text in your Figma file.
+6. **Figma web pages**: a plugin brings one page (a frame) into Colorroom; every element is
+   tagged (button, card, heading, background…), you try design systems on your own page, and
+   Colorroom sends the result back as a copy of the frame with variables and text styles.
 7. **macOS**, a signed Windows app, and an installer.

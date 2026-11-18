@@ -17,7 +17,7 @@ internet.
 
 ![Colorroom FABLE showing an image, its palette and the shade inspector](docs/screenshots/03-inspect-swatch.png)
 
-**Status:** version 3.0, for Windows. macOS support is planned. What works, the known limits
+**Status:** version 3.1, for Windows. macOS support is planned. What works, the known limits
 and what comes next are in [ROADMAP.md](ROADMAP.md). The original browser version,
 Colorroom 1.7, is still here: download [`legacy/index.html`](legacy/index.html) and open it in
 a browser.
@@ -112,6 +112,14 @@ ready for real work. **Library** keeps the palettes you want to come back to, in
   (Deep to Light) and by maximum difference.
 - **Image colors table**: every distinct color with HEX, RGB, HSL, pixel count and share. Sort by
   variety, frequency or HEX, filter by a HEX prefix, and use the slider to show fewer, more distinct shades.
+- **Trace to vector** ("To vector…" above the picture, File > Trace Image to Vector, Ctrl+Shift+T):
+  turns a logo or other flat artwork into clean shapes, one compound shape per color, saved as
+  **SVG** or **PDF**. Both open in Illustrator as editable paths (File > Open, or drag in). Choose
+  how many colors to find, or "Use the palette" so every shape gets one of your palette's exact
+  HEX codes. Sliders set detail and how sharp corners stay; specks below a size are dropped, and
+  "Leave out the background" makes the background and holes (the inside of an O) transparent.
+  Straight edges come out perfectly straight, curves as a few smooth Bezier curves. Works best on
+  logos, icons and flat illustrations; photos turn into many small shapes.
 - **Send colors to My palette**: Ctrl-click or Shift-click rows in the table and choose
   "Add selected to My palette" (Ctrl+Enter), or send a whole design palette with "Add to My palette".
 
@@ -192,6 +200,7 @@ colorroom/
       palettes.py        the 13 palette styles
       shades.py          related shades and tones
       exporters.py       CSV, CSS, JSON, ASE, GPL, PNG
+      vectorize.py       traces an image into flat-color shapes, writes SVG and PDF
       designer.py        My palette: contrast, color vision, tints, CMYK, recoloring, the library
       sample.py          the built-in sample image
     ui/                  the window (PySide6 / Qt)
@@ -201,6 +210,7 @@ colorroom/
       library.py         the Library tab: saved palettes in folders
       page_strip.py      the thumbnails of a document's pages
       document_view.py   the Whole document window
+      vectorize_dialog.py  the Trace to vector window
       image_view.py      the picture, zoom, highlight, markers and eyedropper magnifier
       palette_panel.py   the Design palette panel
       inspector.py       the Shade inspector panel
@@ -234,6 +244,8 @@ themselves and on copies of files in `test-kit/real/` (which is not part of the 
 .venv\Scripts\python -m colorroom analyze photo.jpg --palette triadic --pick "#B47A3C"
 .venv\Scripts\python -m colorroom analyze photo.jpg -n 8 --export palette.ase --csv all-colors.csv
 .venv\Scripts\python -m colorroom analyze sample --json
+.venv\Scripts\python -m colorroom vectorize logo.png -o logo.svg -n 3 --no-background
+.venv\Scripts\python -m colorroom vectorize logo.png -o logo.pdf --use "#1F3A5F" --use "#FFFFFF"
 ```
 
 ## Build the standalone app
@@ -261,6 +273,18 @@ To report a security problem, see [SECURITY.md](SECURITY.md).
 ## License
 
 MIT. See [LICENSE](LICENSE).
+
+## What is new in 3.1
+
+- **Trace to vector**: turn a logo, icon or flat illustration into clean shapes, one compound
+  shape per color, and save it as **SVG** or **PDF** that opens in Illustrator as editable paths.
+  Use the colors Colorroom finds or your palette's exact HEX codes, set the detail and how sharp
+  corners stay, drop small specks, and leave out the background. Straight edges stay straight,
+  curves come out as a few smooth Bezier curves. Also on the command line:
+  `python -m colorroom vectorize logo.png -o logo.svg`.
+- Saving a trace never replaces the file you opened.
+
+![Trace to vector: flat artwork traced into one shape per color](docs/screenshots/36-trace-to-vector.png)
 
 ## What is new in 3.0
 

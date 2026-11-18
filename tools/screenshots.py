@@ -105,6 +105,17 @@ def main() -> int:
         window.inspect(int(window.index.variety_order[0]))
         shot(f"10-{name}")
 
+    # Trace to vector, on flat artwork (3.1).
+    window.open_path(str(ROOT / "tests" / "fixtures" / "images" / "blobs.png"))
+    wait_for(lambda: window.index is not None and not window.is_busy())
+    tracer = window.open_vectorize()
+    tracer.wait_until_traced()
+    settle(0.3)
+    tracer.grab().save(str(OUT / "36-trace-to-vector.png"))
+    print("saved 36-trace-to-vector.png")
+    tracer.close()
+    settle()
+
     window.resize(1100, 720)
     shot("11-small-window")
     window.resize(1460, 940)

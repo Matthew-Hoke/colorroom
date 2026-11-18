@@ -3,6 +3,7 @@
     python -m colorroom                  open the window (with the sample image)
     python -m colorroom photo.jpg        open the window on an image
     python -m colorroom analyze ...      command-line analysis, no window (see cli.py)
+    python -m colorroom vectorize ...    trace an image into SVG or PDF, no window
 
 For checking an installation there is also:
     python -m colorroom --screenshot out.png [photo.jpg]
@@ -16,7 +17,7 @@ import sys
 
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv if argv is None else argv)
-    if len(argv) > 1 and argv[1] in ("analyze", "--help", "-h", "--version"):
+    if len(argv) > 1 and argv[1] in ("analyze", "vectorize", "--help", "-h", "--version"):
         from .cli import main as cli_main
 
         return cli_main(argv[1:])
