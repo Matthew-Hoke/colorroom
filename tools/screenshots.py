@@ -1,6 +1,10 @@
 """Render the app off-screen and save screenshots to docs/screenshots.
 
 Run from the project folder:   .venv\\Scripts\\python tools\\screenshots.py
+Only some of them:             .venv\\Scripts\\python tools\\screenshots.py --only project,dark
+
+`--only` takes parts of file names (comma-separated). Every step still runs, because later
+screens build on earlier ones, but only matching pictures are written, so only those need a look.
 
 No window appears. It is a quick way to check the look after a change, and it
 exercises most of the interface (Your project, open, palette styles, picking, inspecting,
@@ -26,8 +30,17 @@ from colorroom.ui.theme import apply_theme  # noqa: E402
 OUT = ROOT / "docs" / "screenshots"
 
 
+def _only(argv: list[str]) -> list[str]:
+    if "--only" not in argv:
+        return []
+    position = argv.index("--only")
+    value = argv[position + 1] if position + 1 < len(argv) else ""
+    return [part.strip() for part in value.split(",") if part.strip()]
+
+
 def main() -> int:
     OUT.mkdir(parents=True, exist_ok=True)
+    only = _only(sys.argv)
     app = QApplication(sys.argv[:1])
     apply_theme(app)
     window = MainWindow(persist=False)
@@ -49,10 +62,15 @@ def main() -> int:
             if time.monotonic() > deadline:
                 raise TimeoutError("The app did not get ready in time.")
 
+    def save(widget, name: str) -> None:
+        if only and not any(part in name for part in only):
+            return
+        widget.grab().save(str(OUT / f"{name}.png"))
+        print(f"saved {name}.png")
+
     def shot(name: str) -> None:
         settle()
-        window.grab().save(str(OUT / f"{name}.png"))
-        print(f"saved {name}.png")
+        save(window, name)
 
     shot("01-empty")
 
@@ -111,9 +129,26 @@ def main() -> int:
     tracer = window.open_vectorize()
     tracer.wait_until_traced()
     settle(0.3)
-    tracer.grab().save(str(OUT / "36-trace-to-vector.png"))
-    print("saved 36-trace-to-vector.png")
+    save(tracer, "36-trace-to-vector")
     tracer.close()
+    settle()
+
+    # The window for unexpected errors (3.1.1), with its details open.
+    from colorroom.ui.error_dialog import ErrorDialog
+
+    problem = ErrorDialog(
+        "Colorroom FABLE 3.1.1\nPython 3.15 on Windows-11\n\nTraceback (most recent call last):\n"
+        '  File "colorroom/ui/project_tab.py", line 1094, in recolored\n'
+        "ValueError: an example error for this screenshot",
+        window,
+    )
+    problem.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+    problem.toggle_details()
+    problem.show()
+    settle(0.3)
+    save(problem, "37-something-went-wrong")
+    problem.close()
+    problem.deleteLater()
     settle()
 
     window.resize(1100, 720)
@@ -243,8 +278,7 @@ def main() -> int:
         shot("29-document-pages")
         window.show_whole_document()
         settle(0.3)
-        window._document_dialog.grab().save(str(OUT / "30-whole-document.png"))
-        print("saved 30-whole-document.png")
+        save(window._document_dialog, "30-whole-document")
         window._document_dialog.hide()
         window.open_sample()
         wait_for(lambda: window.index is not None and not window.is_busy())

@@ -21,3 +21,6 @@ agents-export/
 # Local planning notes and the exported agent records (internal, not published).
 PLAN_W_UI.md
 agents-export/
+LAUNCH_PLAN.md
+docs/dev/
+docs/archive/

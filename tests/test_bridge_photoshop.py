@@ -25,6 +25,7 @@ import sys
 import threading
 import time
 from pathlib import Path
+from urllib.parse import unquote
 
 import numpy as np
 import pytest
@@ -135,6 +136,31 @@ def test_normalize_mapping():
         normalize_mapping({"#AABBCC": "#000000", "#abc": "#111111"})
     with pytest.raises(BridgeError):
         normalize_mapping({"blue": "#000000"})
+
+
+def test_paths_for_the_scripts_keep_a_percent_sign_literal():
+    """ExtendScript's File() decodes "%XX", so "My%20Poster" must reach it as "My%2520Poster"."""
+    from colorroom.core.bridges import illustrator_win, indesign_win
+
+    raw = r"C:\Work\My%20Poster 100%.psd"
+    assert base.script_path(raw) == "C:/Work/My%2520Poster 100%25.psd"
+    assert photoshop_win._posix(raw) == illustrator_win._posix(raw) == base.script_path(raw)
+    assert indesign_win._js_path(raw).endswith("/Work/My%2520Poster 100%25.psd")
+    assert base.script_path(r"C:\Work\Poster.psd") == "C:/Work/Poster.psd"  # plain names unchanged
+
+
+def test_a_program_working_on_another_file_fails_the_export(tmp_path):
+    """The tripwire behind the "%" fix: a program reporting another path fails the check."""
+    target = tmp_path / "Poster - Colorroom A.psd"
+    good = ApplyReport("Photoshop", "x", None, {})
+    base.check_worked_on(good, "Photoshop", str(target).upper(), target)  # Windows paths ignore case
+    assert good.checks == {"Photoshop worked on the copy Colorroom made": True}
+    bad = ApplyReport("Photoshop", "x", None, {})
+    base.check_worked_on(bad, "Photoshop", str(tmp_path / "Poster - Colorroom A%.psd"), target)
+    assert bad.checks["Photoshop worked on the copy Colorroom made"] is False
+    silent = ApplyReport("Photoshop", "x", None, {})
+    base.check_worked_on(silent, "Photoshop", "", target)  # no path reported: nothing claimed
+    assert silent.checks == {}
 
 
 def test_output_path_never_reuses_a_name(tmp_path):
@@ -344,10 +370,11 @@ class FakePhotoshop:
         mapping = normalize_mapping(MAPPING)
         after, changes = _after(ANSWER, mapping, skip_ids={13})
         if name == "photoshop_apply.jsx":
-            assert Path(args["path"]).is_file(), "the copy must exist before Photoshop opens it"
+            opened = fs_name(args["path"])
+            assert Path(opened).is_file(), "the copy must exist before Photoshop opens it"
             if self.fail_apply:
                 raise BridgeError("Photoshop reported a problem: test", code="script")
-            return {"ok": True, "before": ANSWER, "changes": changes, "skipped": [{"id": 13, "reason": "locked", "detail": "all"}], "errors": [], "saved": True}
+            return {"ok": True, "before": {**ANSWER, "source": opened}, "changes": changes, "skipped": [{"id": 13, "reason": "locked", "detail": "all"}], "errors": [], "saved": True}
         if name == "photoshop_read.jsx":
             if not self.land:
                 after["layers"][0]["parts"][0]["hex"] = "#1D3557"
@@ -355,10 +382,30 @@ class FakePhotoshop:
         raise AssertionError(name)
 
 
+def fs_name(script_path: str) -> str:
+    """What ExtendScript's ``new File(path).fsName`` gives back: "%XX" decoded, Windows slashes."""
+    return str(Path(unquote(script_path)))
+
+
 def _fake_bridge(monkeypatch, fake):
     bridge = PhotoshopBridge()
     monkeypatch.setattr(bridge, "run_script", fake)
     return bridge
+
+
+def test_a_percent_sign_in_the_name_reaches_photoshop_unchanged(monkeypatch, tmp_path):
+    """End to end with a fake that decodes paths like ExtendScript: the copy is the file used."""
+    source = tmp_path / "My%20Poster 100%.psd"
+    source.write_bytes(b"8BPS original bytes")
+    fake = FakePhotoshop()
+    report = _fake_bridge(monkeypatch, fake).apply(source, MAPPING)
+    assert report.ok, report.summary()
+    assert report.checks["Photoshop worked on the copy Colorroom made"] is True
+    assert Path(report.saved).name == "My%20Poster 100% - Colorroom A.psd"
+
+    monkeypatch.setattr(photoshop_win, "_posix", lambda path: str(Path(path)).replace("\\", "/"))  # the old, unescaped path
+    with pytest.raises(AssertionError, match="the copy must exist"):
+        _fake_bridge(monkeypatch, FakePhotoshop()).apply(source, MAPPING)  # Photoshop would look for "My Poster"
 
 
 def test_apply_works_on_a_copy_and_reports(monkeypatch, tmp_path):

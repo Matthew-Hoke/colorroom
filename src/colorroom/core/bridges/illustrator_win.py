@@ -44,10 +44,12 @@ from .base import (
     NotAvailable,
     Skipped,
     check_targets,
+    check_worked_on,
     compose_script,
     file_hash,
     normalize_mapping,
     output_path,
+    script_path,
     verify,
 )
 
@@ -137,7 +139,7 @@ def registered() -> bool:
 
 
 def _posix(path) -> str:
-    return str(Path(path)).replace("\\", "/")
+    return script_path(path)
 
 
 # ---- colors, as the scripts describe them -----------------------------------------------------
@@ -934,6 +936,7 @@ class IllustratorBridge(Bridge):
         check_definitions(before, after, expected, report)
         check_structure(before, after, report)
         self._explain(report, before, done, rules, wanted)
+        check_worked_on(report, "Illustrator", (before.get("document") or {}).get("path"), target)
         report.checks["the original file is unchanged"] = file_hash(source) == original
         if leave_open:
             self.run_script("illustrator_open.jsx", {"path": _posix(target)})

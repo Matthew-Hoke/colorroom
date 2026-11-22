@@ -38,10 +38,12 @@ from .base import (
     NotAvailable,
     Skipped,
     check_targets,
+    check_worked_on,
     compose_script,
     file_hash,
     normalize_mapping,
     output_path,
+    script_path,
     verify,
 )
 
@@ -106,7 +108,7 @@ def registered() -> bool:
 
 
 def _posix(path) -> str:
-    return str(Path(path)).replace("\\", "/")
+    return script_path(path)
 
 
 # ---- turning Photoshop's answer into a manifest ----------------------------------------------
@@ -501,6 +503,7 @@ class PhotoshopBridge(Bridge):
         after = manifest_from(self.run_script("photoshop_read.jsx", {"path": _posix(target), "preview": "", "leave_open": bool(leave_open)}), target)
         verify(before, after, raw.get("changes") or [], report)
         self._explain(report, before, raw)
+        check_worked_on(report, self.program, (raw.get("before") or {}).get("source"), target)
         report.checks["the original file is unchanged"] = file_hash(source) == original
         if report_path is not None:
             report.write(report_path)

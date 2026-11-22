@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -53,3 +54,27 @@ def sample_index() -> ColorIndex:
 @pytest.fixture
 def blobs_index() -> ColorIndex:
     return build_index("blobs")
+
+
+@pytest.fixture(autouse=True)
+def _free_main_windows():
+    """Delete every main window a test made, once the test and its own fixtures are done.
+
+    A closed window otherwise stays in memory with its ~600 widgets, and every theme switch
+    restyles all widgets still alive, so each test got slower than the one before (15 s per test
+    by the end of the run). No test shares a window with another test."""
+    yield
+    module = sys.modules.get("colorroom.ui.main_window")
+    if module is None:  # this test never touched the interface
+        return
+    from PySide6.QtCore import QCoreApplication, QEvent
+    from PySide6.QtWidgets import QApplication
+
+    app = QApplication.instance()
+    if app is None:
+        return
+    for widget in app.topLevelWidgets():
+        if isinstance(widget, module.MainWindow):
+            widget.close()
+            widget.deleteLater()
+    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)

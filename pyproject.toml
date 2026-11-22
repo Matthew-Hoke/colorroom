@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "colorroom-fable"
-version = "3.1.0"
+version = "3.1.1"
 description = "Colorroom FABLE: find the colors in any image and build palettes from them."
 readme = "README.md"
 license = "MIT"
@@ -19,7 +19,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=8", "pyinstaller>=6.10"]
+dev = ["pytest>=8", "pyinstaller>=6.10", "ruff>=0.8", "mypy>=1.13"]
 # Lets Colorroom drive Photoshop, Illustrator and InDesign on Windows ("Export to Photoshop").
 adobe = ["pywin32>=306; sys_platform == 'win32'"]
 
@@ -42,3 +42,23 @@ markers = [
     "illustrator: drives Illustrator on this computer (COLORROOM_LIVE=1 only)",
     "indesign: drives InDesign on this computer (COLORROOM_LIVE=1 only)",
 ]
+
+# Code checks (launch plan L0: report only; L3 makes them "must pass").
+#   .venv\Scripts\python -m ruff check .      .venv\Scripts\python -m mypy
+[tool.ruff]
+line-length = 160
+target-version = "py311"
+extend-exclude = ["legacy", "design-presets", "test-kit", "plugins", "packaging", "docs"]
+
+[tool.ruff.lint]
+# Pyflakes + pycodestyle errors, likely bugs, and the silent "except: pass" the L3 cleanup removes.
+select = ["E", "F", "W", "B", "BLE001", "S110"]
+ignore = ["E402"]  # tests set Qt up before their imports
+
+[tool.mypy]
+python_version = "3.11"
+files = ["src/colorroom"]
+ignore_missing_imports = true
+check_untyped_defs = true
+warn_unused_ignores = true
+warn_redundant_casts = true

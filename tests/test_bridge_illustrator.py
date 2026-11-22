@@ -18,6 +18,7 @@ import os
 import re
 import shutil
 from pathlib import Path
+from urllib.parse import unquote
 
 import pytest
 
@@ -308,7 +309,10 @@ class FakeIllustrator(ai.IllustratorBridge):
             raise BridgeError("Illustrator reported a problem: test", code="script")
         if name == "illustrator_read.jsx":
             self.reads += 1
-            return copy.deepcopy(self.before if self.reads == 1 else self.after)
+            answer = copy.deepcopy(self.before if self.reads == 1 else self.after)
+            if (args or {}).get("path") and isinstance(answer.get("document"), dict):
+                answer["document"]["path"] = str(Path(unquote(args["path"])))  # like File(path).fsName
+            return answer
         if name == "illustrator_apply.jsx":
             return {"ok": True, "targets": ai.rgb_targets(args["mapping"]), "changes": [], "skipped": [], "colorMode": "RGB"}
         return {"ok": True}

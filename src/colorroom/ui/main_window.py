@@ -43,7 +43,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .. import APP_NAME, __version__
+from .. import APP_NAME, __version__, logs
 from ..core import documents, palettes
 from ..core.designer import Library, Project
 from ..core.exporters import PALETTE_FORMATS, palette_text, save_palette, write_inventory_csv
@@ -51,6 +51,7 @@ from ..core.index import MAX_PIXELS, AnalysisCancelled, ColorIndex, ImageError, 
 from ..core.loader import IMAGE_EXTENSIONS, LoadedImage, load_image
 from ..core.sample import SAMPLE_FILE_NAME, SAMPLE_NAME, sample_image
 from .document_view import DocumentDialog
+from .error_dialog import ErrorReports, open_log_folder
 from .image_view import ImageView, Marker, qimage_to_rgba
 from .inspector import InspectorPanel
 from .inventory import InventoryView, format_share
@@ -137,6 +138,7 @@ class MainWindow(QMainWindow):
         self._page_signals = _PageSignals()
         self._document_dialog: Optional[DocumentDialog] = None
         self.pool = QThreadPool.globalInstance()
+        self.error_reports: Optional[ErrorReports] = None  # see attach_error_reports
 
         self._build_ui()
         self._build_menus()
@@ -506,6 +508,8 @@ class MainWindow(QMainWindow):
             self.theme_actions[mode] = item
 
         help_menu = self.menuBar().addMenu("&Help")
+        help_menu.addAction(action("Open &log folder", self.open_log_folder))
+        help_menu.addSeparator()
         help_menu.addAction(action(f"&About {APP_NAME}", self.show_about))
 
     def show_initial(self) -> None:
@@ -1599,7 +1603,22 @@ class MainWindow(QMainWindow):
             "Fully transparent pixels are skipped. For animated images the first frame is read.</p>",
         )
 
+    def attach_error_reports(self) -> ErrorReports:
+        """Show unexpected errors (caught by `logs.start_logging`) in a plain window.
+
+        Called by the app at start, after the log was started; tests attach it themselves."""
+        self.error_reports = ErrorReports(self)
+        logs.set_reporter(self.error_reports.report)
+        return self.error_reports
+
+    def open_log_folder(self) -> None:
+        if not open_log_folder():
+            self.message(f"Could not open the log folder ({logs.log_folder()}).", error=True)
+
     def closeEvent(self, event) -> None:
+        if self.error_reports is not None:
+            logs.set_reporter(None)
+            self.error_reports = None
         self._save_settings()
         self.cancel_work()
         self.project.cancel_work()

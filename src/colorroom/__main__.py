@@ -28,7 +28,7 @@ def run_gui(argv: list[str]) -> int:
     from PySide6.QtCore import Qt, QTimer
     from PySide6.QtWidgets import QApplication
 
-    from . import APP_NAME
+    from . import APP_NAME, logs
     from .ui.main_window import MainWindow
     from .ui.theme import apply_theme
 
@@ -37,6 +37,8 @@ def run_gui(argv: list[str]) -> int:
         position = argv.index("--screenshot")
         screenshot = argv[position + 1] if position + 1 < len(argv) else "colorroom-fable.png"
         del argv[position : position + 2]
+    if screenshot is None:
+        logs.start_logging()  # the packaged app has no console: errors go to the log file
 
     if sys.platform == "win32":
         # Give the app its own taskbar identity (and icon) instead of Python's.
@@ -53,6 +55,7 @@ def run_gui(argv: list[str]) -> int:
     apply_theme(app)
     window = MainWindow(persist=screenshot is None)
     if screenshot is None:
+        window.attach_error_reports()
         window.show_initial()
     else:
         window.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)

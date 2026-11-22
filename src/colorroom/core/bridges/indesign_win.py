@@ -348,7 +348,7 @@ def _session(start: bool):
 
 
 def _js_path(path: Union[str, os.PathLike]) -> str:
-    return Path(path).resolve().as_posix()
+    return base.script_path(Path(path).resolve())
 
 
 def run_script(script: Union[str, Path], args: Optional[Mapping] = None, *, start: bool = False, timeout: float = 300.0) -> dict:
@@ -791,6 +791,7 @@ def apply(
         results = {str(item.get("id")): item for item in answer.get("results") or []}
         after = _document_from(_run(worker, "indesign_read", {"path": _js_path(target)}, timeout, "checking the saved file"))
         renamed = _check(before, after, steps, results, report, space)
+        base.check_worked_on(report, "InDesign", answer.get("saved"), target)
         if idml_path:
             _check_idml(idml_path, report, renamed)
         report.ok = all(report.checks.values()) and bool(report.changed)

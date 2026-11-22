@@ -130,6 +130,28 @@ def check_targets(source, save_as, extensions: Sequence[str], overwrite: bool = 
     return source, target
 
 
+def script_path(path) -> str:
+    """A file path written for Adobe's scripts: forward slashes, and every "%" as "%25".
+
+    ExtendScript's ``File()`` reads a path as a URI and decodes "%XX" sequences, so a file named
+    ``My%20Poster.psd`` would become ``My Poster.psd``: the program would open or save another
+    file than the one Colorroom checked. Writing "%" as "%25" makes ``File()`` decode it back to
+    the real name."""
+    return str(Path(path)).replace("\\", "/").replace("%", "%25")
+
+
+def check_worked_on(report: "ApplyReport", program: str, reported, expected) -> None:
+    """Record whether the program says it worked on the very file Colorroom checked.
+
+    `reported` is the path the script read back from the program (``fsName``). Escaping "%"
+    already makes it match; this check makes any mismatch fail the export instead of passing
+    silently. Nothing is recorded when the program reported no path."""
+    if not reported:
+        return
+    same = str(Path(str(reported))).casefold() == str(Path(expected)).casefold()
+    report.checks[f"{program} worked on the copy Colorroom made"] = same
+
+
 def file_hash(path) -> str:
     digest = hashlib.sha256()
     with open(path, "rb") as handle:

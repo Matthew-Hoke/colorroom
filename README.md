@@ -186,6 +186,7 @@ colorroom/
   src/colorroom/
     __main__.py          starts the app
     cli.py               command-line tool (no window)
+    logs.py              the error log on this computer (nothing is sent anywhere)
     core/                the engine: no window code in here
       loader.py          opens image files, converts color profiles to sRGB
       documents.py       PDF, Illustrator and Photoshop files, pages, exact colors, picture layers
@@ -211,6 +212,7 @@ colorroom/
       page_strip.py      the thumbnails of a document's pages
       document_view.py   the Whole document window
       vectorize_dialog.py  the Trace to vector window
+      error_dialog.py    the "Something went wrong" window
       image_view.py      the picture, zoom, highlight, markers and eyedropper magnifier
       palette_panel.py   the Design palette panel
       inspector.py       the Shade inspector panel
@@ -263,6 +265,11 @@ Colorroom FABLE has no network code. Files are opened, analyzed and exported on 
 computer. The only things it remembers are your window layout, recent-files list and palettes,
 which stay in your user profile.
 
+It also keeps a small log of unexpected errors in `%LOCALAPPDATA%\ColorroomFABLE\logs` (at most
+about 4 MB), so a problem can be explained later. Error messages in it can name files you
+opened. The log is never sent anywhere; **Help › Open log folder** shows it, and you decide
+whether to share it.
+
 When you press **Export to Photoshop** (or Illustrator, InDesign), Colorroom talks to that
 program on your own computer through Windows' automation interface (COM). It asks before it
 starts a program the first time, works only on a copy of your file, and never writes over the
@@ -273,6 +280,19 @@ To report a security problem, see [SECURITY.md](SECURITY.md).
 ## License
 
 MIT. See [LICENSE](LICENSE).
+
+## What is new in 3.1.1
+
+- **When something goes wrong, you see it.** An unexpected error now opens a plain "Something
+  went wrong" window with **Copy details** for a bug report, instead of failing silently. The
+  details are also kept in a log on your computer (see Privacy and security);
+  **Help › Open log folder** opens it.
+- **File names with a "%" sign** (like `Poster 100%.psd`) now reach Photoshop, Illustrator and
+  InDesign exactly. Before, a name such as `My%20Poster.psd` could be read by the program as a
+  different file. Every export also checks that the program worked on the very copy Colorroom
+  made, and fails clearly if not.
+
+![The window for unexpected errors, with its details open](docs/screenshots/37-something-went-wrong.png)
 
 ## What is new in 3.1
 

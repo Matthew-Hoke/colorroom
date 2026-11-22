@@ -13,6 +13,7 @@ from typing import Callable
 from PySide6.QtCore import QObject, QRunnable, Signal
 
 from ..core.index import AnalysisCancelled
+from ..logs import LOG
 
 
 class TaskSignals(QObject):
@@ -53,7 +54,8 @@ class Task(QRunnable):
             result = self._work(self._progress, self._cancel.is_set)
         except AnalysisCancelled:
             self.signals.failed.emit(self.task_id, None)
-        except Exception as error:  # reported to the user by the window
+        except Exception as error:  # reported to the user by the window; the log keeps the details
+            LOG.warning("Background task %s failed", self.task_id, exc_info=True)
             self.signals.failed.emit(self.task_id, error)
         else:
             self.signals.finished.emit(self.task_id, result)
