@@ -80,6 +80,11 @@ JAVASCRIPT = 1246973031  # ScriptLanguage.JAVASCRIPT ('jscr')
 SCRIPTS = Path(__file__).with_name("scripts")
 SOURCE_SUFFIXES = (".indd", ".idml")
 BUILTIN_NAMES = ("Black", "Paper", "Registration", "None")
+#: The page background Colorroom adds when Paper gets a new color (Fable 5.2, 2026-11-21). Paper
+#: itself only colors the screen, so the color lives in this swatch, on frames in this layer.
+BACKGROUND_LAYER = "Colorroom background"
+BACKGROUND_SWATCH = "Colorroom Background"
+PAPER_LABEL = "Paper (page background)"
 
 _RPC_BUSY = (-2147418111, -2147417846)  # RPC_E_CALL_REJECTED, RPC_E_SERVERCALL_RETRYLATER
 _RETRIES = 40
@@ -441,6 +446,11 @@ class IndesignDocument:
     def color_mode(self) -> str:
         return {"PRINT_INTENT": "CMYK"}.get(self.intent, "RGB")
 
+    @property
+    def has_background(self) -> bool:
+        """An earlier Colorroom export already gave this document its background layer."""
+        return any(layer.name == BACKGROUND_LAYER for layer in self.layers)
+
     def swatch(self, key: str) -> Optional[IndesignSwatch]:
         """Find a swatch by id or by name."""
         for item in self.swatches:
@@ -643,8 +653,14 @@ def active_document() -> Optional[dict]:
 # --------------------------------------------------------------------------------------------
 
 
+def _is_paper(item: IndesignSwatch) -> bool:
+    return item.kind == "color" and item.name == "Paper" and item.builtin
+
+
 def _plan(doc: IndesignDocument, mapping: Mapping, space: str, include_spot: bool, report: ColorReport) -> list[dict]:
-    """Turn {old: new} into one step per color. Skips go into the report with a reason."""
+    """Turn {old: new} into one step per color. Skips go into the report with a reason.
+
+    A new color for Paper becomes one entry marked ``"background": True`` (see `apply`)."""
     colors = doc.colors()
     steps: dict[str, dict] = {}
     for old, new in mapping.items():
@@ -675,7 +691,22 @@ def _plan(doc: IndesignDocument, mapping: Mapping, space: str, include_spot: boo
             continue
         for item in matches:
             label = f"'{item.name}'" if item.named else f"an unnamed color ({item.hex})"
-            if item.builtin or not item.editable:
+            if _is_paper(item):
+                # Paper cannot hold a printing color: the new color becomes a background layer.
+                if doc.has_background:
+                    why = (
+                        f"this file already has a '{BACKGROUND_LAYER}' layer from an earlier export. "
+                        f"Change its swatch '{BACKGROUND_SWATCH}' like any other color."
+                    )
+                    report.skipped.append({"what": "the page background", "why": why})
+                elif new_values is not None or new_hex is None:
+                    report.skipped.append({"what": "the page background", "why": "it needs a hex color, not ink values."})
+                elif item.id not in steps:
+                    red, green, blue = (int(new_hex[i : i + 2], 16) for i in (1, 3, 5))
+                    out_space = "RGB" if space == "rgb" or doc.color_mode != "CMYK" else "CMYK"
+                    step = {"paper": item.id, "space": out_space, "rgb": [red, green, blue]}
+                    steps[item.id] = {"step": step, "item": item, "wanted": new_hex, "background": True}
+            elif item.builtin or not item.editable:
                 report.skipped.append({"what": label, "why": "it is built into InDesign and cannot be changed. Give the frames and text a new swatch in InDesign instead."})
             elif item.model in ("mixed", "registration") or item.space not in ("RGB", "CMYK", "Lab"):
                 report.skipped.append({"what": label, "why": f"it is a {item.space or item.model} color, which Colorroom does not change."})
@@ -778,7 +809,8 @@ def apply(
                 "open": _js_path(open_path),
                 "save": _js_path(target),
                 "idml": _js_path(idml_path) if idml_path else "",
-                "plan": [entry["step"] for entry in steps],
+                "plan": [entry["step"] for entry in steps if not entry.get("background")],
+                "background": next((entry["step"] for entry in steps if entry.get("background")), None),
             },
             timeout,
             "changing the colors",
@@ -790,7 +822,7 @@ def apply(
 
         results = {str(item.get("id")): item for item in answer.get("results") or []}
         after = _document_from(_run(worker, "indesign_read", {"path": _js_path(target)}, timeout, "checking the saved file"))
-        renamed = _check(before, after, steps, results, report, space)
+        renamed = _check(before, after, steps, results, report, space, background=answer.get("background"))
         base.check_worked_on(report, "InDesign", answer.get("saved"), target)
         if idml_path:
             _check_idml(idml_path, report, renamed)
@@ -815,11 +847,29 @@ def _close(first: list, second: list, tolerance: float) -> bool:
     return len(first) == len(second) and all(abs(float(a) - float(b)) <= tolerance for a, b in zip(first, second))
 
 
-def _check(before: IndesignDocument, after: IndesignDocument, steps: list[dict], results: dict, report: ColorReport, space: str) -> dict:
-    """Fill in the report's checks. Returns {id: new name} for swatches InDesign renamed."""
+def _check(
+    before: IndesignDocument, after: IndesignDocument, steps: list[dict], results: dict, report: ColorReport, space: str,
+    background: Optional[dict] = None,
+) -> dict:
+    """Fill in the report's checks. Returns {id: new name} for swatches InDesign renamed.
+
+    `background` is what the script answered for the page background (None when not asked)."""
     checks = report.checks
     renamed: dict = {}
+    paper = next((entry for entry in steps if entry.get("background")), None)
+    steps = [entry for entry in steps if not entry.get("background")]
+    made = bool(paper and background and background.get("ok"))
     shape_before, shape_after = before.shape(), after.shape()
+    if made:
+        # The background is the one addition that is meant: a bottom layer, its frames, a swatch.
+        frames = int(background.get("frames") or 0)
+        shape_before["layers"] = [*shape_before["layers"], (BACKGROUND_LAYER, True, True)]
+        shape_before["page items"] += frames
+        kinds = dict(shape_before["page item kinds"])
+        kinds["Rectangle"] = kinds.get("Rectangle", 0) + frames
+        shape_before["page item kinds"] = dict(sorted(kinds.items()))
+        if ("color", BACKGROUND_SWATCH) not in shape_before["swatch names"]:
+            shape_before["swatch names"] = sorted([*shape_before["swatch names"], ("color", BACKGROUND_SWATCH)])
     # A swatch named after its values ("C=100 M=90 Y=10 K=0") is renamed by InDesign itself to
     # its new values. That one rename is expected; any other is a difference.
     for entry in steps:
@@ -836,6 +886,9 @@ def _check(before: IndesignDocument, after: IndesignDocument, steps: list[dict],
         report.notes.append("These changed although only colors should have: " + ", ".join(differences) + ".")
 
     changed_ids = {entry["item"].id for entry in steps}
+    if paper is not None:
+        changed_ids.add(paper["item"].id)
+        changed_ids.add(str((background or {}).get("id") or ""))
     others_same = True
     for old in before.swatches:
         if old.id in changed_ids:
@@ -897,10 +950,63 @@ def _check(before: IndesignDocument, after: IndesignDocument, steps: list[dict],
             notes.append("This was an unnamed color; it was changed in place and stays unnamed.")
         change.note = " ".join(notes)
         report.changed.append(change)
+    if paper is not None:
+        report.changed.append(_background_change(paper, background or {}, after, report))
+        checks["the page background is a locked layer behind everything"] = report.changed[-1].verified
     checks["every changed color reads back from the saved file as set"] = all(change.verified for change in report.changed)
-    if space == "rgb" or all(entry["step"]["space"] == "RGB" for entry in steps):
+    if space == "rgb" or all(entry["step"]["space"] == "RGB" for entry in [*steps, *([paper] if paper else [])]):
         checks["every changed color has the exact new hex"] = all(change.exact for change in report.changed)
     return renamed
+
+
+def _background_change(paper: dict, result: dict, after: IndesignDocument, report: ColorReport) -> SwatchChange:
+    """The page background as one more changed "swatch": Paper's new color, read back."""
+    item: IndesignSwatch = paper["item"]
+    step = paper["step"]
+    now = after.swatch(BACKGROUND_SWATCH)
+    change = SwatchChange(
+        id=str(result.get("id") or (now.id if now else "0")),
+        name=BACKGROUND_SWATCH,
+        model="process",
+        old_hex=item.hex,
+        wanted_hex=paper["wanted"],
+        space_before=item.space,
+        space_after=_SPACES.get(step["space"], step["space"]),
+        values_before=list(item.values),
+        values_after=[float(v) for v in result.get("values") or []],
+    )
+    if not result.get("ok"):
+        change.note = f"InDesign did not add the page background: {result.get('error') or 'no answer'}"
+        return change
+    frames = int(result.get("frames") or 0)
+    if now is not None:
+        change.got_hex = now.hex
+        set_ok = now.space == change.space_after and _close(now.values, change.values_after, 0.01)
+        if step["space"] == "RGB":
+            set_ok = set_ok and _close(now.values, step["rgb"], 0.01)
+        last = after.layers[-1] if after.layers else None
+        on_bottom = last is not None and last.name == BACKGROUND_LAYER and last.locked
+        change.verified = set_ok and on_bottom and frames > 0
+        change.exact = change.verified and now.hex == change.wanted_hex
+    direct = int(result.get("direct") or 0)
+    where = f"{frames - direct} on parent pages" + (f", {direct} on pages that show no parent items" if direct else "")
+    report.notes.append(
+        f"Page background: a locked layer '{BACKGROUND_LAYER}' behind everything, with {frames} "
+        f"{'frame' if frames == 1 else 'frames'} ({where}) reaching into the bleed, filled with the new swatch "
+        f"'{BACKGROUND_SWATCH}'. Edit that swatch to change every page at once."
+    )
+    moved = sum(int(result.get(key) or 0) for key in ("styles", "items", "text", "cells", "stops"))
+    if moved:
+        places = "place" if moved == 1 else "places"
+        report.notes.append(f"{moved} {places} that used Paper (styles, frames, text, table cells) now use '{BACKGROUND_SWATCH}' too.")
+    refused = int(result.get("refused") or 0)
+    if refused:
+        report.notes.append(f"{refused} locked or built-in {'use' if refused == 1 else 'uses'} of Paper could not be changed and stayed white.")
+    if step["space"] != "RGB":
+        change.note = f"Kept as {change.space_after}: InDesign converted the new color with the document's color profile."
+        if change.verified and not change.exact:
+            change.note += f" It shows as {change.got_hex}; choose 'rgb' to get {change.wanted_hex} exactly."
+    return change
 
 
 def _check_idml(idml_path: Path, report: ColorReport, renamed: Optional[dict] = None) -> None:
@@ -1030,6 +1136,29 @@ def to_manifest(doc: IndesignDocument, manifest_path: Path, preview_path: Option
     layers: list[ManifestLayer] = []
     unused = 0
     for item in doc.colors():
+        if _is_paper(item) and item.hex and not doc.has_background:
+            # The white of the pages. A new color for it becomes the background layer (see `apply`).
+            uses = item.uses + item.text_uses + item.stop_uses
+            paper_notes = [f"A new color adds a locked bottom layer '{BACKGROUND_LAYER}' to every page; Paper itself only colors the screen."]
+            if uses:
+                paper_notes.append(f"{uses} {'frame or text run uses' if uses == 1 else 'frames and text runs use'} Paper and follow the new color.")
+            layers.append(
+                ManifestLayer(
+                    id=int(item.id),
+                    name=PAPER_LABEL,
+                    path=f"Swatches / {PAPER_LABEL}",
+                    kind="fill",
+                    visible=True,
+                    locked=False,
+                    bounds=None,
+                    colors=[("fill", item.hex)],
+                    parts=[ColorPart(key=f"swatch/{item.id}", where="fill", hex=item.hex, label="page background")],
+                    detail="the paper color of every page",
+                    notes=paper_notes,
+                    signature=json.dumps(["Paper", "page background"]),
+                )
+            )
+            continue
         if item.builtin or not item.editable or not item.hex or item.space not in ("RGB", "CMYK", "Lab"):
             continue
         if not item.in_use:

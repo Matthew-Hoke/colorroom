@@ -470,8 +470,14 @@ def test_plan_matches_like_indesign_shows_it():
     assert "12" not in plan and "152" not in plan
     assert plan["300"]["rgb"] == [18, 52, 86]  # the unnamed color in use
     why = {item["what"]: item["why"] for item in report.skipped}
-    assert "built into InDesign" in why["'Paper'"]
     assert "tint of 'CR RGB Blue'" in why["#A5B8EF"]
+    # Paper cannot hold a printing color: its new color becomes the page background.
+    paper = next(entry for entry in steps if entry.get("background"))
+    assert paper["step"] == {"paper": "15", "space": "CMYK", "rgb": [0, 0, 0]} and paper["wanted"] == "#000000"
+
+    black_report = idml.ColorReport(route="indesign", source="t.indd")
+    assert indesign_win._plan(doc, {"Black": "#111111"}, "keep", True, black_report) == []
+    assert "built into InDesign" in black_report.skipped[0]["why"]
 
     rgb_report = idml.ColorReport(route="indesign", source="t.indd")
     rgb_steps = indesign_win._plan(doc, {"#EF4136": "#10B981", "CR Spot Green": "#000000"}, "rgb", False, rgb_report)
@@ -503,6 +509,90 @@ def test_check_verifies_each_value():
     assert blue.verified and blue.exact
     assert not red.verified  # the saved file still has the old red: caught
     assert report.checks["every changed color reads back from the saved file as set"] is False
+
+
+def _with_background(space="CMYK", values=(3.1, 2.4, 25.9, 0), hex="#F6F4C3", frames=2, **changes):
+    """The recorded document after the script added the page background."""
+    data = recorded_read()
+    data["layers"] = [*data["layers"], {"name": "Colorroom background", "visible": True, "locked": True}]
+    data["swatches"] = [*data["swatches"], {
+        "id": "400", "name": "Colorroom Background", "listed": True, "named": True, "type": "Color", "kind": "color", "model": "PROCESS",
+        "space": space, "values": list(values), "hex": hex, "hexExact": space == "RGB", "editable": True, "uses": frames, "textUses": 0,
+        "lockedUses": 0, "stopUses": 0, "tintUses": 0,
+    }]
+    data["items"] += frames
+    data["itemKinds"] = {**data["itemKinds"], "Rectangle": data["itemKinds"]["Rectangle"] + frames}
+    data.update(changes)
+    return data
+
+
+def test_a_new_paper_color_becomes_a_background_layer():
+    before = indesign_win._document_from(recorded_read())
+    report = idml.ColorReport(route="indesign", source="t.indd")
+    steps = indesign_win._plan(before, {"#FFFFFF": "#F6F4C3"}, "keep", True, report)
+    assert [entry["step"] for entry in steps] == [{"paper": "15", "space": "CMYK", "rgb": [246, 244, 195]}]
+    answer = {"ok": True, "id": "400", "space": "CMYK", "values": [3.1, 2.4, 25.9, 0], "frames": 2, "direct": 0}
+    answer.update(styles=1, items=2, text=3, cells=0, stops=0, refused=1)
+    after = indesign_win._document_from(_with_background())
+    indesign_win._check(before, after, steps, {}, report, "keep", background=answer)
+    assert all(report.checks.values()), report.checks
+    assert report.checks["the page background is a locked layer behind everything"] is True
+    (change,) = report.changed
+    assert change.name == "Colorroom Background" and change.verified and change.exact and change.old_hex == "#FFFFFF"
+    notes = " ".join(report.notes)
+    assert "2 frames (2 on parent pages)" in notes and "6 places that used Paper" in notes and "1 locked or built-in use" in notes
+
+    shared = indesign_win.to_apply_report(report, {"#FFFFFF": "#F6F4C3"})
+    assert shared.changed[0].name == "Colorroom Background" and not shared.changed[0].problems
+
+
+def test_a_background_that_did_not_land_is_caught():
+    before = indesign_win._document_from(recorded_read())
+    plan = lambda report: indesign_win._plan(before, {"#FFFFFF": "#F6F4C3"}, "rgb", True, report)  # noqa: E731
+    answer = {"ok": True, "id": "400", "space": "RGB", "values": [246, 244, 195], "frames": 2}
+
+    # The layer is not the bottom one.
+    moved = _with_background(space="RGB", values=(246, 244, 195))
+    moved["layers"] = [moved["layers"][-1], *moved["layers"][:-1]]
+    report = idml.ColorReport(route="indesign", source="t.indd")
+    indesign_win._check(before, indesign_win._document_from(moved), plan(report), {}, report, "rgb", background=answer)
+    assert report.checks["the page background is a locked layer behind everything"] is False
+
+    # The swatch holds another color than asked.
+    report = idml.ColorReport(route="indesign", source="t.indd")
+    wrong = indesign_win._document_from(_with_background(space="RGB", values=(250, 250, 250), hex="#FAFAFA"))
+    indesign_win._check(before, wrong, plan(report), {}, report, "rgb", background=answer)
+    assert report.checks["every changed color reads back from the saved file as set"] is False
+
+    # InDesign refused: nothing was added, and the report says so.
+    report = idml.ColorReport(route="indesign", source="t.indd")
+    indesign_win._check(before, before, plan(report), {}, report, "rgb", background={"ok": False, "error": "no room"})
+    assert "did not add the page background: no room" in report.changed[0].note and not report.changed[0].verified
+
+    # Exact in RGB.
+    report = idml.ColorReport(route="indesign", source="t.indd")
+    good = indesign_win._document_from(_with_background(space="RGB", values=(246, 244, 195)))
+    indesign_win._check(before, good, plan(report), {}, report, "rgb", background=answer)
+    assert all(report.checks.values()) and report.checks["every changed color has the exact new hex"] is True
+
+
+def test_a_file_that_already_has_the_background_is_not_given_a_second_one():
+    doc = indesign_win._document_from(_with_background())
+    assert doc.has_background
+    report = idml.ColorReport(route="indesign", source="t.indd")
+    steps = indesign_win._plan(doc, {"#FFFFFF": "#000000", "#F6F4C3": "#112233"}, "keep", True, report)
+    assert [entry["step"]["name"] for entry in steps] == ["Colorroom Background"]  # changed like any swatch
+    assert "already has a 'Colorroom background' layer" in report.skipped[0]["why"]
+
+
+def test_paper_is_listed_as_the_page_background(work):
+    manifest = indesign_win.to_manifest(indesign_win._document_from(recorded_read()), work / "t.colorroom.json")
+    paper = next(layer for layer in manifest.layers if layer.name == "Paper (page background)")
+    assert paper.colors == [("fill", "#FFFFFF")] and "locked bottom layer" in paper.notes[0]
+    assert "#FFFFFF" in [color.hex for color in manifest.colors()]
+    again = indesign_win.to_manifest(indesign_win._document_from(_with_background()), work / "t2.colorroom.json")
+    assert not [layer for layer in again.layers if layer.name == "Paper (page background)"]
+    assert [layer for layer in again.layers if layer.name == "Colorroom Background"]
 
 
 def test_compose_sends_arguments_as_data():
@@ -537,7 +627,8 @@ def test_manifest_and_report_for_the_shared_bridge(work):
     doc = indesign_win._document_from(recorded_read())
     manifest = indesign_win.to_manifest(doc, work / "t.colorroom-manifest.json")
     names = [layer.name for layer in manifest.layers]
-    assert names == ["CR RGB Blue", "CR CMYK Red", "CR Spot Green", "Unnamed color #781EA0"]  # in use, not built in
+    # Paper (the page background), then the colors in use that are not built in.
+    assert names == ["Paper (page background)", "CR RGB Blue", "CR CMYK Red", "CR Spot Green", "Unnamed color #781EA0"]
     blue = manifest.layer(239)
     assert blue.colors == [("fill", "#1D4ED8"), ("text", "#1D4ED8"), ("gradient", "#1D4ED8")]
     assert blue.parts[0].key == "swatch/239" and "2 frame fills and strokes" in blue.notes[0]
@@ -683,6 +774,45 @@ def test_live_apply_rgb_makes_every_hex_exact(kit):
 
 @pytest.mark.indesign
 @live
+def test_live_page_background(kit):
+    """A new color for Paper: InDesign itself draws every page with it, and nothing else moved."""
+    from PIL import Image
+
+    settings = user_settings()
+    target = LIVE_KIT / "colorroom-indesign-test - Colorroom background.indd"
+    report = indesign_win.apply(kit["indd"], {"Paper": "#F6F4C3", "#EF4136": "#10B981"}, target, space="rgb", overwrite=True)
+    assert report.ok, report.summary()
+    assert user_settings() == settings
+    changed = {change.name: change for change in report.changed}
+    assert changed["Colorroom Background"].exact and changed["Colorroom Background"].got_hex == "#F6F4C3"
+
+    after = indesign_win.read(target)
+    assert after.has_background and after.layers[-1].name == "Colorroom background" and after.layers[-1].locked
+    assert after.swatch("Colorroom Background").hex == "#F6F4C3"
+    assert after.swatch("Paper").values == kit["doc"].swatch("Paper").values  # Paper itself is untouched
+    assert after.pages == kit["doc"].pages and after.stories == kit["doc"].stories
+
+    # What InDesign draws. Page 2 shows bare paper: now the new color, not white. Page 1 has the
+    # document's own full-page tint rectangle, which rightly stays in front of the background.
+    corners = {}
+    for page in (1, 2):
+        picture = indesign_win.preview(target, LIVE_KIT / f"background-page-{page}.png", page=page, resolution=72)
+        with Image.open(picture) as image:
+            corners[page] = image.convert("RGB").getpixel((3, 3))
+    assert all(abs(got - want) <= 3 for got, want in zip(corners[2], (246, 244, 195), strict=True)), corners
+    assert all(abs(got - want) <= 3 for got, want in zip(corners[1], (165, 184, 239), strict=True)), corners
+
+    # A second export of that file changes the swatch and adds no second layer.
+    again = LIVE_KIT / "colorroom-indesign-test - Colorroom background 2.indd"
+    second = indesign_win.apply(target, {"Paper": "#000000", "Colorroom Background": "#DDEEFF"}, again, space="rgb", overwrite=True)
+    assert second.ok, second.summary()
+    twice = indesign_win.read(again)
+    assert [layer.name for layer in twice.layers].count("Colorroom background") == 1
+    assert twice.swatch("Colorroom Background").hex == "#DDEEFF"
+
+
+@pytest.mark.indesign
+@live
 def test_live_preview(kit):
     from PIL import Image
 
@@ -734,7 +864,8 @@ def test_live_shared_bridge(kit):
     bridge = indesign_win.IndesignBridge()
     manifest = bridge.read(kit["indd"], work_dir=LIVE_KIT / "bridge")
     assert manifest.preview is not None and manifest.preview.is_file()
-    assert {layer.name for layer in manifest.layers} == {"CR RGB Blue", "CR CMYK Red", "CR Spot Green", "CR Stop Orange", "CR Purple"}
+    names = {"Paper (page background)", "CR RGB Blue", "CR CMYK Red", "CR Spot Green", "CR Stop Orange", "CR Purple"}
+    assert {layer.name for layer in manifest.layers} == names
     report = bridge.apply(kit["indd"], {"#1D4ED8": "#7C3AED", "#F97316": "#FACC15"}, option="Bridge", report_path=LIVE_KIT / "bridge-report.json")
     assert isinstance(report, base.ApplyReport) and report.ok, report.summary()
     assert Path(report.saved).name == "colorroom-indesign-test - Colorroom Bridge.indd"
