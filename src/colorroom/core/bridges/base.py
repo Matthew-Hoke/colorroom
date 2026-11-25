@@ -259,12 +259,13 @@ class ApplyReport:
     problems: list[str] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
     checks: dict = field(default_factory=dict)  # name -> bool, document-wide checks
+    toned: list[Skipped] = field(default_factory=list)  # pixel layers mapped onto the palette by tone layers above them
 
     @property
     def ok(self) -> bool:
         return (
             self.saved is not None
-            and bool(self.changed)
+            and bool(self.changed or self.toned)
             and all(layer.verified for layer in self.changed)
             and not self.problems
             and all(self.checks.values())
@@ -275,15 +276,22 @@ class ApplyReport:
         lines = []
         name = Path(self.saved).name if self.saved else "the copy"
         count = len(self.changed)
+        toned = len(self.toned)
         if self.saved is None:
             lines.append("Nothing was saved.")
-        elif count == 0:
+        elif count == 0 and not toned:
             lines.append(f"No layer in {name} uses the colors you changed.")
-        else:
+        elif count:
             lines.append(f"{count} {'layer' if count == 1 else 'layers'} changed in {name}.")
+        if self.saved is not None and toned:
+            lines.append(
+                f"{toned} picture {'layer was' if toned == 1 else 'layers were'} toned to your palette in {name}: "
+                "a Black & White and a Gradient Map layer above each one map its light and dark onto the palette. "
+                "The pixels themselves are untouched; hide those two layers to see the original."
+            )
         bad = [layer for layer in self.changed if not layer.verified]
         close = [part for layer in self.changed for part in layer.parts if part.verified and not part.exact]
-        if self.changed and not bad and not self.problems and all(self.checks.values()):
+        if (self.changed or self.toned) and not bad and not self.problems and all(self.checks.values()):
             if close:
                 lines.append(
                     f"Checked by opening the saved file again: nothing else changed. {len(close)} "
@@ -330,13 +338,14 @@ class ApplyReport:
 # ---- the check ---------------------------------------------------------------------------
 
 
-def verify(before: Manifest, after: Manifest, changes: Sequence[dict], report: ApplyReport) -> ApplyReport:
+def verify(before: Manifest, after: Manifest, changes: Sequence[dict], report: ApplyReport, added: Sequence[int] = ()) -> ApplyReport:
     """Compare the saved file (`after`) with the copy as it was opened (`before`).
 
     `changes` are what the program says it changed: `{id, key, from, to}`. Every one must be
     found in the saved file with the new color; every other color must be what it was; every
     layer must still be there with the same signature (name, kind, text, fonts, sizes, bounds,
     effects); and the document's size, resolution, mode and bit depth must be unchanged.
+    `added` are the ids of layers Colorroom itself added (tone layers); the caller checks those.
     """
     before_parts = {(layer.id, part.key): part for layer in before.layers for part in layer.parts}
     after_parts = {(layer.id, part.key): part for layer in after.layers for part in layer.parts}
@@ -371,7 +380,8 @@ def verify(before: Manifest, after: Manifest, changes: Sequence[dict], report: A
             else:
                 result.problems.append(text)
     before_ids = [layer.id for layer in before.layers]
-    after_ids = [layer.id for layer in after.layers]
+    extra = {int(identity) for identity in added}
+    after_ids = [layer.id for layer in after.layers if layer.id not in extra]
     report.checks["every layer is still there, in the same order"] = before_ids == after_ids
     changed_signatures = []
     for layer in before.layers:

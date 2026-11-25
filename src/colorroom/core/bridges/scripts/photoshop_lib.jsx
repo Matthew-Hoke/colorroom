@@ -256,9 +256,11 @@ CR.scanObject = function (obj, classId, path, out, stop) {
 
 // ---- the walker: copy with new colors ------------------------------------------------------
 
-// ctx = {map: {"#OLD": "#NEW"}, changes: [], accept: function (path) -> bool or null}.
-// Returns a copy of desc; every accepted color found in map is replaced by its new RGB color
-// and recorded in ctx.changes as {key, from, to}. Everything else is copied as it is.
+// ctx = {map: {"#OLD": "#NEW"}, changes: [], accept: function (path) -> bool or null,
+//        parts: {key: "#NEW"} or null, known: {key: true} or null}.
+// Returns a copy of desc; every accepted color that has a new color (CR.wanted) is replaced
+// by its new RGB color and recorded in ctx.changes as {key, from, to}. Everything else is
+// copied as it is.
 CR.recolor = function (desc, path, ctx) {
     var out = new ActionDescriptor(), i;
     for (i = 0; i < desc.count; i++) {
@@ -339,13 +341,46 @@ CR.recolorList = function (list, path, ctx) {
     return out;
 };
 
+// Photoshop keeps the first of several effects of one kind twice: alone ("fx/dropShadow/...")
+// and in its list ("fx/dropShadowMulti/0/..."). The read lists only the list's copy.
+CR.mirrorKey = function (path) {
+    var found = /^fx\/([A-Za-z]+)\/(.*)$/.exec(path);
+    if (!found || /Multi$/.test(found[1])) {
+        return null;
+    }
+    return "fx/" + found[1] + "Multi/0/" + found[2];
+};
+
+// The new color for the color at path, or null to leave it. With ctx.parts (tone first,
+// Colorroom decided every color the read found) a color the read found changes only if it is
+// in ctx.parts; a copy the read never saw follows the one it mirrors, else ctx.map by HEX.
+CR.wanted = function (ctx, path, hex) {
+    var mirror;
+    if (ctx.parts) {
+        if (ctx.parts.hasOwnProperty(path)) {
+            return ctx.parts[path];
+        }
+        if (ctx.known.hasOwnProperty(path)) {
+            return null;
+        }
+        mirror = CR.mirrorKey(path);
+        if (mirror !== null && ctx.parts.hasOwnProperty(mirror)) {
+            return ctx.parts[mirror];
+        }
+        if (mirror !== null && ctx.known.hasOwnProperty(mirror)) {
+            return null;
+        }
+    }
+    return ctx.map.hasOwnProperty(hex) ? ctx.map[hex] : null;
+};
+
 // Returns [classId, descriptor].
 CR.recolorObject = function (obj, classId, path, ctx) {
     var info, wanted, before, copy;
     if (CR.isColor(classId)) {
         info = CR.hexOf(obj, classId);
-        if (info && ctx.map.hasOwnProperty(info.hex) && (!ctx.accept || ctx.accept(path))) {
-            wanted = ctx.map[info.hex];
+        wanted = info ? CR.wanted(ctx, path, info.hex) : null;
+        if (wanted && wanted !== info.hex && (!ctx.accept || ctx.accept(path))) {
             ctx.changes.push({ key: path, from: info.hex, to: wanted });
             return [CR.c("RGBC"), CR.rgbDesc(wanted)];
         }

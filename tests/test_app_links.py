@@ -59,6 +59,7 @@ class FakeBridge:
 
     def apply(self, source_path, mapping, save_as=None, *, option="A", **options):
         self.applied.append((str(source_path), dict(mapping), option))
+        self.options = options
         report = ApplyReport("Photoshop", str(source_path), str(source_path).replace(".psd", " - Colorroom A.psd"), dict(mapping))
         return report
 
@@ -99,6 +100,89 @@ def test_a_program_that_is_not_installed_is_not_offered(tmp_path):
     assert set(links) == {"psd", "psb", "ai", "indd", "idml"}
     assert links["psd"] is links["psb"] and links["indd"] is links["idml"]
     assert callable(getattr(links["indd"], "preview", None)) and not hasattr(links["psd"], "preview")
+
+
+# ---- Photoshop, tone first (launch plan R6) --------------------------------------------------
+
+#: The Photoshop test document's main colors, and a new palette (#457B9D keeps its color).
+TONE_RECIPE = Recipe(["#FFFFFF", "#E63946", "#1D3557", "#457B9D"], ["#F4EBD0", "#E76F51", "#1B2A4A", None])
+
+
+def _recorded_manifest():
+    """What Photoshop read from tests/fixtures/photoshop_make_test_doc.jsx's document."""
+    import json
+
+    from colorroom.core.bridges.photoshop_win import manifest_from
+
+    answer = json.loads((Path(__file__).parent / "fixtures" / "photoshop_read_answer.json").read_text(encoding="utf-8"))
+    return manifest_from(answer, "a.psd")
+
+
+def test_tone_plan_gives_flat_colors_exact_palette_hexes():
+    plan = app_links.tone_plan(_recorded_manifest(), TONE_RECIPE)
+    assert plan.parts[7] == {"adj/0/solidColorLayer/color": "#E76F51"}  # Solid fill, a table color
+    assert plan.parts[18] == {"text/textStyleRange/0/textStyle/color": "#1B2A4A"}  # Caption
+    assert plan.parts[9] == {"stroke/strokeStyleContent/color": "#1B2A4A"}  # the fill #457B9D stays
+    assert plan.parts[16]["text/textStyleRange/0/textStyle/color"] == "#1B2A4A"  # #111827: not in the table, by lightness
+    flat = [new for keys in plan.parts.values() for key, new in keys.items() if "/gradient/" not in key]
+    assert set(flat) <= set(TONE_RECIPE.targets) - {None}
+    assert plan.mapping["#E63946"] == "#E76F51" and "#457B9D" not in plan.mapping
+    assert "fx/solidFill/color" not in plan.parts.get(12, {})  # the Badge overlay belongs to #457B9D, which stays
+
+
+def test_tone_plan_keeps_every_gradients_order():
+    from colorroom.core.tonemap import lab_of
+
+    manifest = _recorded_manifest()
+    plan = app_links.tone_plan(manifest, TONE_RECIPE)
+    gradient_map = manifest.layer(6)
+    stops = [plan.parts[6].get(part.key, part.hex) for part in gradient_map.parts]
+    assert stops == ["#1B2A4A", "#E76F51", "#F4EBD0"]  # dark to light, exact palette colors
+    flipped = Recipe(["#1D3557", "#F1FAEE"], ["#F4EBD0", "#1B2A4A"])  # the dark stop takes a light role
+    stops = [app_links.tone_plan(manifest, flipped).parts[6].get(part.key, part.hex) for part in gradient_map.parts]
+    lightness = lab_of(stops)[:, 0]
+    assert lightness[0] < lightness[1] < lightness[2]  # still dark to light: photos never turn negative
+
+
+def test_tone_plan_tones_picture_layers_unless_left_alone():
+    manifest = _recorded_manifest()
+    plan = app_links.tone_plan(manifest, TONE_RECIPE)
+    assert plan.tone["layers"] == [12, 5, 4, 2, 1]  # Badge (Photoshop skips it: an overlay covers it), Gray ramp, Smart photo, Photo pixels, Background
+    assert plan.tone["bw"]["red"] == 48 and plan.tone["stops"][0][0] == 0 and plan.tone["stops"][-1][0] == 4096
+    assert plan.toned == 5 and plan.count == sum(len(keys) for keys in plan.parts.values())
+    photo = manifest.layer(2).bounds
+    alone = Recipe(TONE_RECIPE.colors, TONE_RECIPE.targets, [tuple(photo)])
+    assert app_links.tone_plan(manifest, alone).tone["layers"] == [12, 5, 4, 1]
+    nothing = app_links.tone_plan(manifest, Recipe(TONE_RECIPE.colors, [None] * 4))
+    assert nothing.empty and nothing.tone is None
+
+
+class RecordedBridge(FakeBridge):
+    def read(self, path, *, work_dir=None, preview=True, leave_open=False):
+        return _recorded_manifest()
+
+
+def test_the_photoshop_link_sends_the_tone_plan(tmp_path):
+    bridge = RecordedBridge([])
+    link = app_links.program_links(start=False)["psd"]
+    link._factory, link.work_dir = (lambda: bridge), tmp_path
+    steps = []
+    link.export(request_for(tmp_path / "poster.psd", TONE_RECIPE), lambda f, t: steps.append(t))
+    (_, mapping, _), = bridge.applied
+    assert bridge.options["parts"] == app_links.tone_plan(_recorded_manifest(), TONE_RECIPE).parts
+    assert bridge.options["tone"]["layers"] == [12, 5, 4, 2, 1]
+    assert mapping["#E63946"] == "#E76F51"
+    assert any("tones of 5 picture layers" in step for step in steps)
+
+
+def test_tone_plan_explains_flat_palettes_left_out_colors_and_profiles():
+    manifest = _recorded_manifest()
+    assert app_links.tone_plan(manifest, TONE_RECIPE).notes == []
+    light = Recipe(["#FFFFFF", "#E63946", "#1D3557"], ["#F4EBD0", "#E8D5C4", "#C9D6E8"])  # all light; two equally light
+    notes = " ".join(app_links.tone_plan(manifest, light).notes)
+    assert "look flat" in notes and "#C9D6E8 is almost as light" in notes
+    manifest.color_profile = "Adobe RGB (1998)"
+    assert "not sRGB" in " ".join(app_links.tone_plan(manifest, TONE_RECIPE).notes)
 
 
 # ======================================================================================

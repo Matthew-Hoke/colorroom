@@ -471,6 +471,87 @@ def test_apply_refuses_when_the_export_is_open_and_notes_unsaved_originals(monke
 # ---- errors and availability -----------------------------------------------------------------
 
 
+TONE_STOPS = [[0, "#1B2A4A"], [2048, "#E76F51"], [4096, "#F4EBD0"]]
+
+
+class FakeTonePhotoshop:
+    """Answers like photoshop_apply.jsx does with `parts` and `tone`: one fill changes, and the
+    tone pair lands right above Gray ramp (id 5), unless `damage` says otherwise."""
+
+    def __init__(self, damage=""):
+        self.damage = damage
+        self.calls = []
+
+    def __call__(self, script, args=None, *, start=None):
+        name = Path(script).name
+        self.calls.append((name, dict(args or {})))
+        if name == "photoshop_probe.jsx":
+            return {"ok": True, "version": "27.4.0", "documents": []}
+        if name == "photoshop_apply.jsx":
+            changes = [{"id": 7, "key": "adj/0/solidColorLayer/color", "from": "#E63946", "to": "#E76F51"}]
+            added = [{"of": 5, "bw": 101, "map": 102}]
+            before = {**ANSWER, "source": fs_name(args["path"])}
+            return {"ok": True, "before": before, "changes": changes, "skipped": [], "errors": [], "added": added, "saved": True}
+        if name == "photoshop_read.jsx":
+            after = copy.deepcopy(ANSWER)
+            layers = after["layers"]
+            next(layer for layer in layers if layer["id"] == 7)["parts"][0]["hex"] = "#E76F51"
+            template = next(layer for layer in layers if layer["id"] == 6)
+            palette = {**copy.deepcopy(template), "id": 102, "name": photoshop_win.TONE_NAMES[1], "path": photoshop_win.TONE_NAMES[1]}
+            stops = TONE_STOPS[:-1] + [[4096, "#FFFFFF"]] if self.damage == "stops" else TONE_STOPS
+            palette["parts"] = [
+                {
+                    "key": f"adj/0/gradientMapClass/gradient/colors/{n}/color",
+                    "hex": color,
+                    "exact": True,
+                    "model": "rgb",
+                    "stop": {"location": location, "type": "userStop"},
+                }
+                for n, (location, color) in enumerate(stops)
+            ]
+            black_white = {**copy.deepcopy(template), "id": 101, "name": photoshop_win.TONE_NAMES[0], "path": photoshop_win.TONE_NAMES[0]}
+            black_white.update(parts=[], adjustments=["blackAndWhite"])
+            spot = 0 if self.damage == "place" else next(n for n, layer in enumerate(layers) if layer["id"] == 5)
+            layers[spot:spot] = [palette, black_white]
+            return {"ok": True, **after}
+        raise AssertionError(name)
+
+
+def test_apply_tone_first_sends_parts_and_checks_the_tone_layers(monkeypatch, tmp_path):
+    source = tmp_path / "Poster.psd"
+    source.write_bytes(b"8BPS original bytes")
+    fake = FakeTonePhotoshop()
+    parts = {7: {"adj/0/solidColorLayer/color": "#e76f51"}}
+    tone = {"layers": [5], "stops": TONE_STOPS, "bw": {"red": 53, "yellow": 96, "green": 83, "cyan": 88, "blue": 34, "magenta": 62}}
+    report = _fake_bridge(monkeypatch, fake).apply(source, {}, parts=parts, tone=tone)
+    assert report.ok, report.summary()
+    sent = [args for name, args in fake.calls if name == "photoshop_apply.jsx"][0]
+    assert sent["parts"] == {"7": {"adj/0/solidColorLayer/color": "#E76F51"}}
+    assert sent["tone"]["layers"] == [5] and sent["tone"]["names"] == list(photoshop_win.TONE_NAMES)
+    assert [item.path for item in report.toned] == ["Gray ramp"]
+    assert "Gray ramp" not in {item.path for item in report.skipped}  # toned, not left alone
+    assert "Photo pixels" in {item.path for item in report.skipped}  # not asked to tone: left alone as before
+    assert "1 picture layer was toned to your palette" in report.summary()
+
+
+@pytest.mark.parametrize("damage", ["stops", "place"])
+def test_apply_tone_first_catches_wrong_tone_layers(monkeypatch, tmp_path, damage):
+    source = tmp_path / "Poster.psd"
+    source.write_bytes(b"8BPS original bytes")
+    tone = {"layers": [5], "stops": TONE_STOPS, "bw": {"red": 53, "yellow": 96, "green": 83, "cyan": 88, "blue": 34, "magenta": 62}}
+    report = _fake_bridge(monkeypatch, FakeTonePhotoshop(damage)).apply(source, {}, parts={7: {"adj/0/solidColorLayer/color": "#E76F51"}}, tone=tone)
+    assert not report.ok
+    assert report.checks["the tone layers are in place, with the palette's stops"] is False
+
+
+def test_apply_with_nothing_at_all_refuses(monkeypatch, tmp_path):
+    source = tmp_path / "Poster.psd"
+    source.write_bytes(b"8BPS original bytes")
+    with pytest.raises(BridgeError) as error:
+        _fake_bridge(monkeypatch, FakeTonePhotoshop()).apply(source, {}, parts={}, tone={"layers": [], "stops": [], "bw": {}})
+    assert error.value.code == "no-changes"
+
+
 class _ComError(Exception):
     pass
 
@@ -590,6 +671,43 @@ def test_live_apply_round_trip(live):
     assert _pixel(after.preview, 440, 480) == "#3A0CA3"  # the gradient map's new first stop
     assert _pixel(after.preview, 100, 480) == "#3366CC"  # pixels are never touched
     assert (after.width, after.height, after.resolution, after.bit_depth) == (800, 600, 144.0, 8)
+
+
+#: The test document's main colors with a new palette; #457B9D keeps its color (launch plan R6).
+TONE_RECIPE_COLORS = (["#FFFFFF", "#E63946", "#1D3557", "#457B9D"], ["#F4EBD0", "#E76F51", "#1B2A4A", None])
+
+
+def _near(found: str, wanted, slack: int = 4) -> bool:
+    return max(abs(int(found[n : n + 2], 16) - int(wanted[(n - 1) // 2])) for n in (1, 3, 5)) <= slack
+
+
+@pytest.mark.photoshop
+def test_live_tone_first(live):
+    """Tone first in Photoshop itself: exact palette colors, and picture layers toned by the pair."""
+    from colorroom.core import app_links, tonemap
+    from colorroom.core.file_export import Recipe
+
+    bridge, document, work = live
+    recipe = Recipe(*TONE_RECIPE_COLORS)
+    plan = app_links.tone_plan(bridge.read(document, work_dir=work, preview=False), recipe)
+    save_as = LIVE / "ps-bridge-test - Colorroom T.psd"
+    report = bridge.apply(document, plan.mapping, save_as, parts=plan.parts, tone=plan.tone, report_path=work / "tone-report.json")
+    assert report.ok, report.summary()
+    assert {item.path for item in report.toned} == {"Gray ramp", "Smart photo", "Photo pixels", "Background"}
+    assert {item.path: item.reason for item in report.skipped}["Group A / Badge"].startswith("a Color Overlay covers it")
+    after = bridge.read(save_as, work_dir=work)
+    layers = _layers_by_path(after)
+    assert set(layers["Solid fill"].colors) == {("fill", "#E76F51")}
+    assert set(layers["Rectangle"].colors) == {("fill", "#457B9D"), ("stroke", "#1B2A4A")}
+    assert [part.hex for part in layers["Gradient Map"].parts] == ["#1B2A4A", "#E76F51", "#F4EBD0"]
+    ramp = tonemap.Table(recipe.colors, recipe.targets).ramp
+    blue = ramp.picture(np.array([[[0x33, 0x66, 0xCC]]], dtype=np.uint8))[0, 0]
+    white = ramp.picture(np.array([[[255, 255, 255]]], dtype=np.uint8))[0, 0]
+    # What Photoshop draws is what Colorroom's preview of the pair draws.
+    assert _near(_pixel(after.preview, 100, 480), blue), (_pixel(after.preview, 100, 480), blue)  # Photo pixels
+    assert _near(_pixel(after.preview, 40, 40), blue), (_pixel(after.preview, 40, 40), blue)  # Smart photo
+    assert _near(_pixel(after.preview, 300, 140), white), (_pixel(after.preview, 300, 140), white)  # Background
+    assert _pixel(after.preview, 300, 140) != "#FFFFFF"
 
 
 @pytest.mark.photoshop

@@ -29,6 +29,7 @@ import threading
 from pathlib import Path
 from typing import Mapping, Optional
 
+from ..colorspace import normalize_hex
 from ..manifest import MANIFEST_SUFFIX, PREVIEW_SUFFIX, Manifest, parse_manifest
 from .base import (
     AppBusy,
@@ -74,7 +75,11 @@ SKIP_REASONS = {
     "locked": "locked in Photoshop",
     "group-locked": "inside a locked group",
     "missing-font": "its font is not installed, and changing the text would replace the font",
+    "clipped": "clipped to the layer below it, so tone layers above it would change that layer too: its pixels are left as they are",
+    "overlaid": "a Color Overlay covers it, so the overlay's color is changed instead of its pixels",
 }
+#: The names of the two tone layers Colorroom adds above a picture layer (launch plan R6).
+TONE_NAMES = ("Colorroom tone: black & white", "Colorroom tone: palette")
 
 
 def _com():
@@ -466,6 +471,8 @@ class PhotoshopBridge(Bridge):
         leave_open: bool = False,
         overwrite: bool = False,
         report_path=None,
+        parts: Optional[Mapping[int, Mapping[str, str]]] = None,
+        tone: Optional[dict] = None,
     ) -> ApplyReport:
         """Change `mapping`'s colors in a copy of `source_path` and check the saved copy.
 
@@ -473,9 +480,24 @@ class PhotoshopBridge(Bridge):
         original is never opened by Photoshop: Colorroom copies the file first and Photoshop
         works on the copy. Layer kinds Colorroom cannot change exactly (pixel layers, smart
         object contents) are left alone and listed in the report.
+
+        Tone first (`app_links.tone_plan`): `parts` gives the new HEX of single colors,
+        `{layer id: {part key: HEX}}`, and wins over `mapping` for every color the read found
+        (`mapping` then only covers copies Photoshop keeps out of sight). `tone` =
+        `{"layers": [ids], "stops": [[location, HEX]], "bw": weights}` adds a clipped Black &
+        White + Gradient Map pair above each of those picture layers; the pixels stay as they are.
         """
         changes = normalize_mapping(mapping)
-        if not changes:
+        by_part = {str(int(identity)): {str(key): normalize_hex(str(new)) for key, new in keys.items()} for identity, keys in (parts or {}).items() if keys}
+        tone_job = None
+        if tone and tone.get("layers"):
+            tone_job = {
+                "layers": [int(identity) for identity in tone["layers"]],
+                "stops": [[int(location), normalize_hex(str(color))] for location, color in tone["stops"]],
+                "bw": {name: int(value) for name, value in tone["bw"].items()},
+                "names": list(TONE_NAMES),
+            }
+        if not changes and not by_part and tone_job is None:
             raise BridgeError("No color is set to change, so there is nothing to export.", code="no-changes")
         target = Path(save_as) if save_as is not None else output_path(source_path, option)
         source, target = check_targets(source_path, target, self.extensions, overwrite)
@@ -490,18 +512,24 @@ class PhotoshopBridge(Bridge):
                     f"{source.name} has unsaved changes in Photoshop. Colorroom used the version saved on disk; your open document was not touched."
                 )
         shutil.copyfile(source, target)
+        job = {"path": _posix(target), "map": changes, "hidden": bool(change_hidden), "locked": bool(change_locked)}
+        if by_part:
+            job["parts"] = by_part
+        if tone_job is not None:
+            job["tone"] = tone_job
         try:
-            raw = self.run_script(
-                "photoshop_apply.jsx",
-                {"path": _posix(target), "map": changes, "hidden": bool(change_hidden), "locked": bool(change_locked)},
-            )
+            raw = self.run_script("photoshop_apply.jsx", job)
         except BaseException:
             target.unlink(missing_ok=True)  # only the copy made a moment ago
             raise
         report.saved = str(target)
         before = manifest_from(raw["before"], target)
         after = manifest_from(self.run_script("photoshop_read.jsx", {"path": _posix(target), "preview": "", "leave_open": bool(leave_open)}), target)
-        verify(before, after, raw.get("changes") or [], report)
+        added = raw.get("added") or []
+        tone_ids = [identity for pair in added for identity in (pair.get("bw"), pair.get("map")) if identity is not None]
+        verify(before, after, raw.get("changes") or [], report, added=tone_ids)
+        if tone_job is not None:
+            self._check_tone(report, before, after, added, tone_job)
         self._explain(report, before, raw)
         check_worked_on(report, self.program, (raw.get("before") or {}).get("source"), target)
         report.checks["the original file is unchanged"] = file_hash(source) == original
@@ -510,9 +538,32 @@ class PhotoshopBridge(Bridge):
         return report
 
     @staticmethod
+    def _check_tone(report: ApplyReport, before: Manifest, after: Manifest, added: list, tone: dict) -> None:
+        """Every tone pair must be in the saved file, right above its layer, with the stops sent."""
+        wanted = [color for _, color in tone["stops"]]
+        order = [layer.id for layer in after.layers]  # top of the Layers panel first
+        good = True
+        for pair in added:
+            base_layer = before.layer(int(pair.get("of", -1)))
+            black_white, palette = after.layer(int(pair.get("bw", -1))), after.layer(int(pair.get("map", -1)))
+            if base_layer is None or black_white is None or palette is None or base_layer.id not in order:
+                good = False
+                report.problems.append("A tone layer Colorroom added is missing from the saved file.")
+                continue
+            stops = [part.hex for part in palette.parts if part.where == "gradient"]
+            spot = order.index(base_layer.id)
+            in_place = spot >= 2 and order[spot - 1] == black_white.id and order[spot - 2] == palette.id
+            if stops != wanted or not in_place or black_white.name != TONE_NAMES[0] or palette.name != TONE_NAMES[1]:
+                good = False
+                report.problems.append(f"“{base_layer.path}”: the tone layers above it are not as Colorroom made them.")
+                continue
+            report.toned.append(Skipped(base_layer.id, base_layer.name, base_layer.path, base_layer.kind, "toned to the palette"))
+        report.checks["the tone layers are in place, with the palette's stops"] = good
+
+    @staticmethod
     def _explain(report: ApplyReport, before: Manifest, raw: dict) -> None:
         """Skipped layers and Photoshop's own errors, in plain words."""
-        listed = set()
+        listed = {item.id for item in report.toned}
         for item in raw.get("skipped") or []:
             layer = before.layer(int(item.get("id", -1)))
             if layer is None:
