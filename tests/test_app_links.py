@@ -6,6 +6,7 @@ trips are in tests/test_bridge_*.py and tests/test_app_links_live.py.
 
 from __future__ import annotations
 
+import dataclasses
 import os
 import time
 from pathlib import Path
@@ -21,7 +22,7 @@ pytest.importorskip("PySide6")
 from PIL import Image  # noqa: E402
 from psd_tools import PSDImage  # noqa: E402
 
-from colorroom.core import app_links, file_export  # noqa: E402
+from colorroom.core import app_links, file_export, palette_fit  # noqa: E402
 from colorroom.core.bridges import ApplyReport, BridgeError  # noqa: E402
 from colorroom.core.file_export import Recipe  # noqa: E402
 from colorroom.core.manifest import Manifest, ManifestLayer  # noqa: E402
@@ -134,27 +135,35 @@ def test_tone_plan_keeps_every_gradients_order():
     from colorroom.core.tonemap import lab_of
 
     manifest = _recorded_manifest()
+    gradient_fill = manifest.layer(8)  # light (#A8DADC) to dark (#6D597A)
     plan = app_links.tone_plan(manifest, TONE_RECIPE)
-    gradient_map = manifest.layer(6)
-    stops = [plan.parts[6].get(part.key, part.hex) for part in gradient_map.parts]
-    assert stops == ["#1B2A4A", "#E76F51", "#F4EBD0"]  # dark to light, exact palette colors
-    flipped = Recipe(["#1D3557", "#F1FAEE"], ["#F4EBD0", "#1B2A4A"])  # the dark stop takes a light role
-    stops = [app_links.tone_plan(manifest, flipped).parts[6].get(part.key, part.hex) for part in gradient_map.parts]
+    stops = [plan.parts[8].get(part.key, part.hex) for part in gradient_fill.parts]
+    palette = (set(TONE_RECIPE.targets) - {None}) | {"#457B9D"}  # #457B9D keeps its color: still in the palette
+    assert set(stops) <= palette and len(set(stops)) == 2  # exact palette colors
     lightness = lab_of(stops)[:, 0]
-    assert lightness[0] < lightness[1] < lightness[2]  # still dark to light: photos never turn negative
+    assert lightness[0] > lightness[1]  # still light to dark, as the designer made it
+    flipped = Recipe(["#6D597A", "#A8DADC"], ["#F4EBD0", "#1B2A4A"])  # the dark stop takes a light role
+    stops = [app_links.tone_plan(manifest, flipped).parts[8].get(part.key, part.hex) for part in gradient_fill.parts]
+    lightness = lab_of(stops)[:, 0]
+    assert lightness[0] > lightness[1]  # the gradient keeps its order: it never turns negative
 
 
-def test_tone_plan_tones_picture_layers_unless_left_alone():
+def test_tone_plan_leaves_pictures_and_adjustment_layers_to_photoshop():
+    """The user (2026-11-25): leave the pictures to Photoshop. Pixel layers, smart objects and
+    adjustment layers keep every color; a layer effect on a pixel layer is a style and changes."""
     manifest = _recorded_manifest()
     plan = app_links.tone_plan(manifest, TONE_RECIPE)
-    assert plan.tone["layers"] == [12, 5, 4, 2, 1]  # Badge (Photoshop skips it: an overlay covers it), Gray ramp, Smart photo, Photo pixels, Background
-    assert plan.tone["bw"]["red"] == 48 and plan.tone["stops"][0][0] == 0 and plan.tone["stops"][-1][0] == 4096
-    assert plan.toned == 5 and plan.count == sum(len(keys) for keys in plan.parts.values())
-    photo = manifest.layer(2).bounds
-    alone = Recipe(TONE_RECIPE.colors, TONE_RECIPE.targets, [tuple(photo)])
-    assert app_links.tone_plan(manifest, alone).tone["layers"] == [12, 5, 4, 1]
+    assert not hasattr(plan, "tone")
+    assert {6, 5, 4, 2, 1}.isdisjoint(plan.parts)  # Gradient Map, Gray ramp, Smart photo, Photo pixels, Background
+    assert all(key.startswith("fx/") for key in plan.parts.get(12, {}))  # Badge: only its effects
+    assert plan.count == sum(len(keys) for keys in plan.parts.values())
+    notes = " ".join(plan.notes)
+    assert "5 picture layers (pixel layers and smart objects) are left exactly as they are" in notes  # Badge too
+    assert "Adjustment layers that color the pictures below them (“Gradient Map”) are left as they are" in notes
     nothing = app_links.tone_plan(manifest, Recipe(TONE_RECIPE.colors, [None] * 4))
-    assert nothing.empty and nothing.tone is None
+    assert nothing.empty
+    grey = app_links.tone_plan(manifest, dataclasses.replace(TONE_RECIPE, greyscale=True))
+    assert {6, 5, 4, 2, 1}.isdisjoint(grey.parts) and grey.parts[7] == {"adj/0/solidColorLayer/color": palette_fit.grey_of("#E63946")}
 
 
 class RecordedBridge(FakeBridge):
@@ -169,18 +178,19 @@ def test_the_photoshop_link_sends_the_tone_plan(tmp_path):
     steps = []
     link.export(request_for(tmp_path / "poster.psd", TONE_RECIPE), lambda f, t: steps.append(t))
     (_, mapping, _), = bridge.applied
-    assert bridge.options["parts"] == app_links.tone_plan(_recorded_manifest(), TONE_RECIPE).parts
-    assert bridge.options["tone"]["layers"] == [12, 5, 4, 2, 1]
+    plan = app_links.tone_plan(_recorded_manifest(), TONE_RECIPE)
+    assert bridge.options["parts"] == plan.parts and "tone" not in bridge.options
     assert mapping["#E63946"] == "#E76F51"
-    assert any("tones of 5 picture layers" in step for step in steps)
+    assert any(f"changing {plan.count} colors" in step for step in steps)
 
 
 def test_tone_plan_explains_flat_palettes_left_out_colors_and_profiles():
     manifest = _recorded_manifest()
-    assert app_links.tone_plan(manifest, TONE_RECIPE).notes == []
+    base = app_links.tone_plan(manifest, TONE_RECIPE).notes
+    assert len(base) == 2 and not any("almost as light" in note for note in base)  # only what stays as it is
     light = Recipe(["#FFFFFF", "#E63946", "#1D3557"], ["#F4EBD0", "#E8D5C4", "#C9D6E8"])  # all light; two equally light
     notes = " ".join(app_links.tone_plan(manifest, light).notes)
-    assert "look flat" in notes and "#C9D6E8 is almost as light" in notes
+    assert "look flat" not in notes and "#C9D6E8 is almost as light" in notes
     manifest.color_profile = "Adobe RGB (1998)"
     assert "not sRGB" in " ".join(app_links.tone_plan(manifest, TONE_RECIPE).notes)
 
@@ -231,7 +241,10 @@ def wait(app, page, timeout=30):
     app.processEvents()
 
 
-def test_export_to_photoshop_asks_first_and_uses_the_exact_colors(app, window, tmp_path):
+def test_export_to_photoshop_asks_first_and_uses_the_exact_colors(app, window, tmp_path, monkeypatch):
+    from colorroom.core import documents
+
+    monkeypatch.setattr(documents.PsdDocument, "picture_mask", lambda self, page, shape: None)  # as if shapes
     page = window.project
     bridge = FakeBridge(["#000000", "#E6C828"])
     page.set_app_links({"psd": app_links.ProgramLink("Photoshop", lambda: bridge, work_dir=tmp_path)})

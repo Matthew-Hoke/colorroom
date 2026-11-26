@@ -17,7 +17,7 @@ internet.
 
 ![Colorroom FABLE showing an image, its palette and the shade inspector](docs/screenshots/03-inspect-swatch.png)
 
-**Status:** version 3.2, for Windows. macOS support is planned. What works, the known limits
+**Status:** version 3.3, for Windows. macOS support is planned. What works, the known limits
 and what comes next are in [ROADMAP.md](ROADMAP.md). The original browser version,
 Colorroom 1.7, is still here: download [`legacy/index.html`](legacy/index.html) and open it in
 a browser.
@@ -73,12 +73,16 @@ ready for real work. **Library** keeps the palettes you want to come back to, in
   original without losing your choices. Greyscale shows your design in gray, each color at its
   own lightness, with photos left out; **Export greyscale copy…** saves that as a file to test
   palettes on.
-- **Photos: Keep · Greyscale · Palette tones**: photos never take the palette's colors directly.
-  Greyscale (the default) makes them black and white; Palette tones maps their light and dark
-  onto your palette like a duotone; Keep leaves them as they are. In Photoshop files Colorroom
-  sees, pixel by pixel, where a photo layer shows, so the artwork on top of a photo is still
-  recolored; in a flat image it makes a best guess. Drag a box on the picture to leave any area
-  alone.
+- **Pictures stay yours**: when Photoshop, Illustrator or InDesign writes the export, pictures are
+  left exactly as they are. In a Photoshop file that means every pixel layer, smart object and
+  adjustment layer: Colorroom changes only shapes, fill layers, strokes, layer effects, gradients
+  and text colors, and adds nothing to your file. The preview leaves the same areas alone, pixel
+  by pixel, so artwork on top of a picture is still recolored.
+- **Photos: Keep · Greyscale · Palette tones** (for images and files Colorroom writes itself):
+  photos never take the palette's colors directly. Keep (the default) leaves them as they are;
+  Greyscale makes them black and white; Palette tones maps their light and dark onto your
+  palette like a duotone. In a flat image Colorroom makes a best guess where the photos are.
+  Drag a box on the picture to leave any area alone.
 - **HEX codes at hand**: the palette you are working with sits under every tab; click a color to
   copy its HEX, or Copy all. Every HEX in the colors table copies on click too.
 - **Readable text**: a line under the picture says how readable the text color is on the
@@ -295,6 +299,18 @@ To report a security problem, see [SECURITY.md](SECURITY.md).
 
 MIT. See [LICENSE](LICENSE).
 
+## What is new in 3.3
+
+- **Pictures are left to Photoshop.** A Photoshop export now changes only shapes, fill layers,
+  strokes, layer effects, gradients and text colors. Pixel layers, smart objects and adjustment
+  layers stay exactly as they are, and Colorroom no longer adds Black & White or Gradient Map
+  layers to your file. The report lists what was left alone.
+- **The preview leaves the same areas alone**, so it shows what the export will change. The
+  Photos switch is hidden for files a design program writes, and photos keep their colors by
+  default everywhere else.
+- Line art and patterns colored by a layer effect (a Color or Gradient Overlay, an inside
+  Stroke) count as artwork, not pictures, so their effect colors change.
+
 ## What is new in 3.2
 
 - **Enough colors for complex files**: files are read into as many main colors as they really
@@ -302,8 +318,7 @@ MIT. See [LICENSE](LICENSE).
   without a role go **By tone** to a palette color of the same lightness instead of all becoming
   one color.
 - **Photos: Keep, Greyscale or Palette tones**, the same in the preview and in the exported file.
-  In Photoshop the photo gets an editable Black & White layer (and a gray Gradient Map you can
-  change later to tint it). Photos under patterns and text in layered Photoshop files are now
+  (Since 3.3, Photoshop exports leave pictures as they are.) Photos under patterns and text in layered Photoshop files are now
   found.
 - **Greyscale view and greyscale copy** of your design, photos left out.
 - **Visual pickers**: swatches with full HEX codes, the current color at the top.

@@ -20,6 +20,7 @@ from psd_tools import PSDImage  # noqa: E402
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
 from colorroom.core import designer, documents  # noqa: E402
+from colorroom.core import project as rules  # noqa: E402
 from colorroom.core.colorspace import oklab_distance  # noqa: E402
 from colorroom.core.documents import DocumentError  # noqa: E402
 from colorroom.ui.main_window import TAB_PROJECT, MainWindow  # noqa: E402
@@ -211,33 +212,33 @@ def window(app):
 
 
 def test_photos_are_found_and_the_switch_keeps_grays_or_tones_them(app, window, tmp_path):
-    """Launch plan R9 (2026-11-25): photos never take the color moves; Keep, Greyscale (the
-    default) or Palette tones decides what happens to them, in the preview as in the export."""
+    """Launch plan R9 (2026-11-25): photos never take the color moves; Keep (the default since
+    3.3), Greyscale or Palette tones decides what happens to them, in the preview as in the export."""
     from colorroom.core import palette_fit, tonemap
 
     project = window.project
     path = tmp_path / "site.png"
     Image.fromarray(web_page(), "RGBA").save(path)
-    assert project.photo_mode() == "grey" and not project.photo_buttons["grey"].isVisible()
+    assert project.photo_mode() == "keep" and not project.photo_buttons["keep"].isVisible()
     assert project.load_upload(path)
     settle(app)
-    assert project.photo_buttons["grey"].isChecked() and project.photo_buttons["keep"].isEnabled()
+    assert project.photo_buttons["keep"].isChecked() and project.photo_row.isVisibleTo(window)
     assert len(project.left_out()) == 1 and close_to(project.left_out()[0], PHOTO_BOX)
     note = project.photo_note.text()
-    assert note.startswith("Photos cover ") and "black and white" in note
+    assert note.startswith("Photos cover ") and "keep their colors" in note
     assert "best guess" in note and project.photo_note.isVisibleTo(window)
     source = project._source
     mask = project.photo_area()
     assert mask is not None and np.array_equal(mask, designer.boxes_mask(source.shape[:2], project.left_out()))
     out = project.recolored()
-    gray = out[mask][:, :3]
-    assert np.all(gray[:, 0] == gray[:, 1]) and np.all(gray[:, 1] == gray[:, 2])  # black and white
+    assert np.array_equal(out[mask], source[mask])  # Keep: exactly as they were
     assert not np.array_equal(out[~mask], source[~mask])  # the rest is recolored
     assert not project.canvas.grab().isNull()
 
-    project.photo_buttons["keep"].click()  # Keep: exactly as they were
-    assert project.photo_mode() == "keep" and "keep their colors" in project.photo_note.text()
-    assert np.array_equal(project.recolored()[mask], source[mask])
+    project.photo_buttons["grey"].click()  # Greyscale: black and white
+    assert project.photo_mode() == "grey" and "black and white" in project.photo_note.text()
+    gray = project.recolored()[mask][:, :3]
+    assert np.all(gray[:, 0] == gray[:, 1]) and np.all(gray[:, 1] == gray[:, 2])
     project.set_photo_mode("palette")  # Palette tones: the Black & White + Gradient Map pair
     toned = project.recolored()
     ramp = tonemap.Table(project._layers.colors, project.targets()).ramp
@@ -284,6 +285,61 @@ def test_dragging_a_box_leaves_that_area_alone(app, window, tmp_path):
     assert project.left_out() == []
 
 
+class _ReadyLink:
+    """A design program that is installed; it is never asked to export here."""
+
+    def available(self):
+        return True
+
+    def export(self, request, progress, cancelled):
+        raise AssertionError("not in this test")
+
+
+def test_when_photoshop_writes_the_file_every_picture_layer_stays(app, window, tmp_path):
+    """The user (2026-11-25): leave the pictures to Photoshop. When Photoshop will write the
+    export, the preview leaves every pixel layer and smart object as it is, like the export,
+    and the Photos switch is not offered."""
+    project = window.project
+    project.set_app_links({"psd": _ReadyLink()})
+    assert project.load_upload(layered_psd(tmp_path / "poster.psd"))
+    settle(app)
+    assert project.pictures_stay() and project.photo_mode() == "keep"
+    assert not project.photo_row.isVisibleTo(window) and project.photo_note.isVisibleTo(window)
+    note = project.photo_note.text()
+    assert note.startswith("Pictures stay as they are (") and "fonts and sizes stay" in note
+    source, out = project._source, project.recolored()
+    assert np.array_equal(out[30:100, 30:130], source[30:100, 30:130])  # the flat block is a pixel layer: it stays
+    assert np.array_equal(out[150:260, 200:360], source[150:260, 200:360])  # the photo stays
+    project.set_photo_mode("grey")  # asked anyway: Photoshop files keep their pictures
+    assert project.photo_mode() == "keep" and np.array_equal(project.recolored()[150:260, 200:360], source[150:260, 200:360])
+    assert project._recipe().photos == "keep" and project._recipe().photo_mask is not None
+
+    project.set_app_links({})  # no Photoshop: Colorroom writes the file, and the switch is back
+    settle(app)
+    assert not project.pictures_stay() and project.photo_row.isVisibleTo(window) and project.photo_mode() == "grey"
+    assert not np.array_equal(project.recolored()[30:100, 30:130], source[30:100, 30:130])  # the flat block is recolored again
+
+    flat = tmp_path / "flat.psd"  # a file that is one picture
+    psd = PSDImage.new("RGB", (120, 80), color=(255, 255, 255))
+    psd.append(psd.create_pixel_layer(Image.fromarray(photo(120, 80, 5), "RGB"), name="Photo"))
+    psd.save(str(flat))
+    project.set_app_links({"psd": _ReadyLink()})
+    assert project.load_upload(flat)
+    settle(app)
+    assert project.photo_note.text().startswith("This file is all pictures (pixel layers).")
+    assert np.array_equal(project.recolored(), project._source)
+
+
+def test_pictures_line():
+    line = rules.pictures_line
+    assert line(0.0, "Photoshop", 0) == "Shapes, fills, gradients and text change color; fonts and sizes stay as they are."
+    assert line(0.42, "Photoshop", 1).startswith("Pictures stay as they are (42% of the page)")
+    assert line(0.42, "Photoshop", 1).endswith("Your box keeps its area as it is.")
+    assert line(1.0, "Photoshop", 0).startswith("This file is all pictures")
+    assert line(0.2, "Illustrator", 0).startswith("Placed photos stay as they are (20% of the page): Illustrator keeps")
+    assert line(0.2, "InDesign", 2, covered=True).startswith("Your boxes cover the whole picture")
+
+
 def test_photo_mask_follows_what_shows_on_top(tmp_path):
     """Launch plan R9: in a Photoshop file the photo is where a photo layer is the top layer that
     shows. Artwork lying on it (an opaque block, text) is artwork; a blended layer and a masked-out
@@ -307,6 +363,9 @@ def test_photo_mask_follows_what_shows_on_top(tmp_path):
         assert not mask[50, 10] and not mask[50, 190]  # paper only
         half = document.photo_mask(0, (50, 100))
         assert half.shape == (50, 100) and half[5, 25] and not half[25, 50]
+        # Every pixel layer, photo or not (what Photoshop leaves alone): here all three layers.
+        pictures = document.picture_mask(0, (100, 200))
+        assert pictures is not None and pictures[50, 100] and pictures[10, 50] and pictures[50, 10] and pictures.all()
     finally:
         document.close()
     pdf = documents.open_document(str(write_pdf(tmp_path / "guide.pdf", BRAND_GUIDE)))
@@ -327,15 +386,13 @@ def test_design_files_work_on_your_project(app, window, tmp_path):
     assert project.facts_label.text().startswith("400 × 300") and "layers" in project.facts_label.text()
     source = project._source
     out = project.recolored()
-    photo = out[150:260, 200:360, :3]  # the photo layer: black and white by default (R9)
-    assert np.all(photo[..., 0] == photo[..., 1]) and np.all(photo[..., 1] == photo[..., 2])
+    assert np.array_equal(out[150:260, 200:360], source[150:260, 200:360])  # the photo layer: kept (3.3 default)
     assert not np.array_equal(out[30:100, 30:130], source[30:100, 30:130])  # the flat block changed
-    project.set_photo_mode("keep")
-    assert np.array_equal(project.recolored()[150:260, 200:360], source[150:260, 200:360])  # Keep: untouched
-    # The file said, pixel by pixel, where its photo shows. Made without Photoshop, it has no layer
-    # ids, so the export finds the photo layer from that area instead.
-    assert project.photo_area() is not None and project._recipe().photo_layers == []
-    assert project._recipe().photo_mask is not None
+    project.set_photo_mode("grey")
+    photo = project.recolored()[150:260, 200:360, :3]
+    assert np.all(photo[..., 0] == photo[..., 1]) and np.all(photo[..., 1] == photo[..., 2])
+    # The file said, pixel by pixel, where its photo shows.
+    assert project.photo_area() is not None and project._recipe().photo_mask is not None
 
     assert project.load_upload(write_pdf(tmp_path / "guide.pdf", BRAND_GUIDE))
     settle(app)

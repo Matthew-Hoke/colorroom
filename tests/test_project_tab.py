@@ -19,7 +19,7 @@ from PySide6.QtCore import QMimeData, QUrl  # noqa: E402
 from PySide6.QtGui import QDesktopServices, QGuiApplication, QShortcut  # noqa: E402
 from PySide6.QtWidgets import QApplication, QFileDialog, QPushButton  # noqa: E402
 
-from colorroom.core import file_export  # noqa: E402
+from colorroom.core import documents, file_export  # noqa: E402
 from colorroom.core import project as rules  # noqa: E402
 from colorroom.core.designer import NamedPalette, PaletteColor  # noqa: E402
 from colorroom.core.index import ImageError  # noqa: E402
@@ -269,9 +269,11 @@ def test_the_arrow_menu_and_the_report_card(app, window, tmp_path, monkeypatch):
     assert not project.report_card.isVisibleTo(window)
 
 
-def test_app_links_take_over_the_export_button(app, window, tmp_path):
+def test_app_links_take_over_the_export_button(app, window, tmp_path, monkeypatch):
     project = window.project
     received = []
+    # As if the poster's layers were shapes: Photoshop leaves pixel layers alone (3.3).
+    monkeypatch.setattr(documents.PsdDocument, "picture_mask", lambda self, page, shape: None)
 
     class FakePhotoshop:
         def __init__(self, ready=True):

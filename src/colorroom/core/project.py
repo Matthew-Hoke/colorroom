@@ -342,6 +342,35 @@ def photos_line(share: float, mode: str, exact: bool, manual: int, whole: bool, 
     return f"Photos cover {amount} of the page ({where}): {PHOTO_DOING.get(mode, PHOTO_DOING['keep'])}." + boxes
 
 
+def pictures_line(share: float, program: str, manual: int, covered: bool = False) -> str:
+    """The line about pictures when a design program writes the export (`ProjectPage.pictures_stay`).
+
+    `share` is how much of the page the pictures cover (0..1): every pixel layer and smart
+    object for Photoshop, the placed photos for Illustrator and InDesign.
+    """
+    if covered:
+        return "Your boxes cover the whole picture, so nothing is recolored. Choose More > Forget my boxes to start again."
+    boxes = ""
+    if manual:
+        boxes = " Your box keeps its area as it is." if int(manual) == 1 else " Your boxes keep their areas as they are."
+    amount = f"{share * 100:.0f}%" if share >= 0.01 else "under 1%"
+    if program == "Photoshop":
+        if share >= 0.995:
+            return (
+                "This file is all pictures (pixel layers). Photoshop exports change only shapes, fills, gradients and text, "
+                "so there is nothing here for Colorroom to change. Export it as PNG or JPEG to recolor the picture itself."
+            )
+        if share <= 0:
+            return "Shapes, fills, gradients and text change color; fonts and sizes stay as they are." + boxes
+        return (
+            f"Pictures stay as they are ({amount} of the page): Photoshop changes only shapes, fills, gradients and "
+            "text colors; fonts and sizes stay." + boxes
+        )
+    if share <= 0:
+        return f"Shapes, gradients and text change color in {program}." + boxes
+    return f"Placed photos stay as they are ({amount} of the page): {program} keeps them as linked or embedded pictures." + boxes
+
+
 def photo_line(share: float, count: int, exact: bool, manual: bool, change_photos: bool, whole: bool) -> str:
     """The line about photo areas under "Colors in your file".
 

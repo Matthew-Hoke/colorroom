@@ -49,16 +49,12 @@ PHOTO_MODES = ("keep", "grey", "palette")
 PHOTO_LABELS = {"keep": "Keep", "grey": "Greyscale", "palette": "Palette tones"}
 PHOTO_TIPS = {
     "keep": "Photos keep their own colors.",
-    "grey": "Photos turn black and white (in Photoshop: an editable Black & White layer; your pixels stay).",
-    "palette": "Photos are toned with your palette, dark to light, like a duotone (in Photoshop: Black & White + Gradient Map).",
+    "grey": "Photos turn black and white.",
+    "palette": "Photos are toned with your palette, dark to light, like a duotone.",
 }
-DEFAULT_PHOTO_MODE = "grey"
-#: The name of the Gradient Map Colorroom adds above a photo turned gray (its Black & White
-#: partner keeps the usual name, `photoshop_win.TONE_NAMES[0]`).
-GREY_MAP_NAME = "Colorroom tone: gray"
-
-#: The Gradient Map that leaves a black-and-white picture as it is: a gray at every 16 levels.
-GREY_STOPS = [(round(gray / 255 * tonemap.LOCATIONS), "#%02X%02X%02X" % (gray, gray, gray)) for gray in sorted(set(range(0, 256, 16)) | {255})]
+#: Photos keep their colors unless the person asks (the user, 2026-11-25: leave pictures alone).
+#: Files a design program writes always keep them: see `ProjectPage.pictures_stay`.
+DEFAULT_PHOTO_MODE = "keep"
 
 
 # ---- helpers -------------------------------------------------------------------------------

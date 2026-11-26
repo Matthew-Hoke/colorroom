@@ -147,14 +147,6 @@ def test_photo_modes():
     assert palette_fit.tone_photos(rgba, None, "grey", None) is rgba
 
 
-def test_grey_stops_leave_a_gray_picture_as_it_is():
-    stops = palette_fit.GREY_STOPS
-    assert stops[0] == (0, "#000000") and stops[-1] == (tonemap.LOCATIONS, "#FFFFFF")
-    for location, color in stops:
-        level = int(color[1:3], 16)
-        assert color == f"#{level:02X}{level:02X}{level:02X}" and abs(location - level / 255 * tonemap.LOCATIONS) <= 0.5
-
-
 def test_scaled_mask():
     mask = np.zeros((4, 6), dtype=bool)
     mask[:2, :3] = True
@@ -210,19 +202,13 @@ def _with(**changes):
     return dataclasses.replace(RECIPE, **changes)
 
 
-def test_photo_layers_follow_the_photo_switch():
+def test_photoshop_leaves_every_picture_whatever_the_photo_switch():
+    """3.3: the photo switch is about the preview of flat pictures; Photoshop files keep their
+    pixel layers, smart objects and adjustment layers exactly as they are."""
     manifest = _manifest()
-    palette = app_links.tone_plan(manifest, RECIPE).tone
-    assert palette["layers"] == [12, 5, 4, 2, 1] and palette["per"] == {}
-    keep = app_links.tone_plan(manifest, _with(photos="keep", photo_layers=[2, 4])).tone
-    assert keep["layers"] == [12, 5, 1]  # the two photos are left as they are
-    grey = app_links.tone_plan(manifest, _with(photos="grey", photo_layers=[2, 4])).tone
-    assert grey["layers"] == [12, 5, 4, 2, 1] and set(grey["per"]) == {"2", "4"}
-    assert grey["per"]["2"]["name"] == palette_fit.GREY_MAP_NAME
-    assert grey["per"]["2"]["stops"] == [[location, color] for location, color in palette_fit.GREY_STOPS]
-    assert grey["stops"] == palette["stops"]  # the other picture layers keep the palette's map
-    toned = app_links.tone_plan(manifest, _with(photos="palette", photo_layers=[2, 4])).tone
-    assert toned["layers"] == [12, 5, 4, 2, 1] and toned["per"] == {}
+    plans = [app_links.tone_plan(manifest, _with(photos=mode)) for mode in palette_fit.PHOTO_MODES]
+    assert all(plan.parts == plans[0].parts for plan in plans)
+    assert {6, 5, 4, 2, 1}.isdisjoint(plans[0].parts)
 
 
 def test_the_note_on_left_out_colors_names_only_palette_colors():
@@ -233,24 +219,14 @@ def test_the_note_on_left_out_colors_names_only_palette_colors():
     assert not any("almost as light" in note for note in shading)
 
 
-def test_photo_layers_can_be_found_from_the_photo_area():
+def test_a_greyscale_copy_makes_every_color_it_changes_gray_and_leaves_pictures():
     manifest = _manifest()
-    left, top, right, bottom = manifest.layer(2).bounds
-    mask = np.zeros((100, 100), dtype=bool)
-    mask[int(top * 100) : int(np.ceil(bottom * 100)), int(left * 100) : int(np.ceil(right * 100))] = True
-    assert 2 in app_links.photo_ids(manifest, _with(photo_mask=mask))
-    assert app_links.photo_ids(manifest, _with(photo_layers=[4])) == {4}
-
-
-def test_a_greyscale_copy_makes_every_color_gray_and_leaves_photos():
-    manifest = _manifest()
-    plan = app_links.tone_plan(manifest, _with(greyscale=True, photo_layers=[2]))
+    plan = app_links.tone_plan(manifest, _with(greyscale=True))
     for keys in plan.parts.values():
         for new in keys.values():
             assert new[1:3] == new[3:5] == new[5:7]  # gray
-    assert 2 not in plan.tone["layers"] and 4 in plan.tone["layers"]
-    assert all(own["name"] == palette_fit.GREY_MAP_NAME for own in plan.tone["per"].values())
-    assert "greyscale copy" in plan.notes[0] and "1 photo layer was left as it is." in plan.notes
+    assert {6, 5, 4, 2, 1}.isdisjoint(plan.parts) and plan.parts[18]  # pictures and the Gradient Map stay; text turns gray
+    assert "greyscale copy" in plan.notes[0] and any("left exactly as they are" in note for note in plan.notes)
 
 
 # ---- the window (R11, R12) ----------------------------------------------------------------------

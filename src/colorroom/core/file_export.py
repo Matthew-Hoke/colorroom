@@ -146,10 +146,10 @@ class Recipe:
     flat: list = field(default_factory=list)  # which main colors are flat fills (Layers.flat)
     # Photos (launch plan R9, 2026-11-25): where they are, at any size (stretched to the page),
     # and what happens to them: "keep", "grey" or "palette" (see `palette_fit.PHOTO_MODES`).
-    # They never take the color moves; `photo_layers` are their Photoshop layer ids, when known.
+    # They never take the color moves. When Photoshop writes the file, the mask is every pixel
+    # layer and smart object (3.3), since Photoshop leaves those exactly as they are.
     photos: str = "keep"
     photo_mask: Optional[np.ndarray] = None
-    photo_layers: list = field(default_factory=list)
     # Greyscale copy (R10): every color but the photos becomes the gray of its own lightness.
     greyscale: bool = False
 

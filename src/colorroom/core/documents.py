@@ -105,6 +105,12 @@ class Document:
         the format can only say where they are as rectangles (`image_boxes`)."""
         return None
 
+    def picture_mask(self, page: int, shape) -> Optional[np.ndarray]:
+        """Where any picture layer (pixel layer or smart object, photo or not) is the top visible
+        layer, at `shape`; None when the file does not say. A Photoshop export leaves exactly
+        these areas as they are, so the preview does too."""
+        return None
+
     def photo_layers(self, page: int) -> list[int]:
         """The file's own ids of its photo layers (Photoshop layer ids), when it has them."""
         return []
@@ -304,6 +310,31 @@ _PICTURE_COLORS = 150
 _PICTURE_TOP8 = 0.6
 
 
+def _painted_over(layer, photo: bool) -> bool:
+    """True when a pixel layer's own colors are hidden under a layer effect a Photoshop export
+    changes: a Color or Gradient Overlay, or (on a layer that is not a photo) a Stroke painted
+    inside it, at half opacity or more in Normal mode. Its pixels are then artwork, not a
+    picture: what shows is the effect's color. Measured 2026-11-26 on a real layered design: line
+    art colored by a wide inside Stroke, a pattern under a 65% Gradient Overlay."""
+    try:
+        effects = layer.effects
+        if not effects or not getattr(effects, "enabled", True):
+            return False
+        for effect in effects:
+            name = type(effect).__name__
+            if not getattr(effect, "enabled", False) or float(getattr(effect, "opacity", 100) or 0) < 50:
+                continue
+            if "NORMAL" not in str(getattr(effect, "blend_mode", "NORMAL")).upper():
+                continue
+            if name in ("ColorOverlay", "GradientOverlay"):
+                return True
+            if name == "Stroke" and not photo and "OUTSIDE" not in str(getattr(effect, "position", "")).upper():
+                return "PATTERN" not in str(getattr(effect, "fill_type", "")).upper()
+    except Exception:  # noqa: BLE001 - effects psd-tools cannot read change nothing here
+        return False
+    return False
+
+
 def _masked(layer, alpha):
     """`alpha` (a PIL "L" picture the size of the layer's rectangle) with the layer's own mask:
     what the mask hides (a cut-out statue's sky, say) is not drawn, so it covers nothing."""
@@ -399,6 +430,7 @@ class PsdDocument(Document):
         self._boxes: dict[int, list] = {}
         self._photo_ids: dict[int, list] = {}
         self._photo_layer_objects: dict[int, set] = {}  # id() of the photo layers, page by page
+        self._masks: dict[tuple, tuple] = {}  # (page, height, width): (photos, pictures)
 
     def _area(self, page: int) -> tuple[int, int, int, int]:
         """(left, top, right, bottom) of the page in the file's own pixels."""
@@ -492,16 +524,27 @@ class PsdDocument(Document):
         it. So artwork lying on top of a photo (patterns, numbers, text, frames) counts as
         artwork, and only the parts where the photo shows are photo.
         """
-        if not self.image_boxes(page):
-            return None
+        return self._layer_masks(page, shape)[0]
+
+    def picture_mask(self, page: int, shape) -> Optional[np.ndarray]:
+        """Like `photo_mask`, for every pixel layer and smart object, photo or not."""
+        return self._layer_masks(page, shape)[1]
+
+    def _layer_masks(self, page: int, shape) -> tuple:
+        """(photos, pictures) in one walk down the layers; see `photo_mask`."""
+        height, width = int(shape[0]), int(shape[1])
+        key = (page, height, width)
+        if key in self._masks:
+            return self._masks[key]
         from PIL import Image
 
-        height, width = int(shape[0]), int(shape[1])
+        self.image_boxes(page)  # finds the photo layers
         left, top, right, bottom = self._area(page)
         scale_x, scale_y = width / max(1, right - left), height / max(1, bottom - top)
         source: Any = self._artboards[page] if self._artboards else self._psd
         photos = self._photo_layer_objects.get(page, set())
         photo = np.zeros((height, width), dtype=bool)
+        picture = np.zeros((height, width), dtype=bool)
         covered = np.zeros((height, width), dtype=bool)
         try:
             layers = [layer for layer in source.descendants() if not layer.is_group() and layer.is_visible()]
@@ -535,12 +578,19 @@ class PsdDocument(Document):
                 cx1, cy1 = min(width, x1), min(height, y1)
                 part = here[cy0 - y0 : cy1 - y0, cx0 - x0 : cx1 - x0]
                 spot = (slice(cy0, cy1), slice(cx0, cx1))
-                if id(layer) in photos:
-                    photo[spot] |= part & ~covered[spot]
+                is_photo = id(layer) in photos
+                if layer.kind in _RASTER_KINDS and not _painted_over(layer, is_photo):
+                    shows = part & ~covered[spot]
+                    picture[spot] |= shows
+                    if is_photo:
+                        photo[spot] |= shows
                 covered[spot] |= part
         except Exception:  # noqa: BLE001 - an unreadable file: fall back on the photo rectangles
-            return None
-        return photo if photo.any() else None
+            result: tuple = (None, None)
+        else:
+            result = (photo if photo.any() else None, picture if picture.any() else None)
+        self._masks = {key: result}  # one size at a time: these can be large
+        return result
 
     def layer_names(self, page: int = 0) -> list[tuple[str, str]]:
         """(name, kind) of every visible layer, top first: text, shape, pixel, smartobject..."""

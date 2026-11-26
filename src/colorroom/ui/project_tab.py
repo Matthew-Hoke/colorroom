@@ -25,7 +25,7 @@ Plain methods for tests sit beside every dialog: `load_upload` (open a file now)
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping, Optional
 
@@ -107,7 +107,7 @@ class _Opened:
     facts: rules.FileFacts
     note: str = ""
     photos: Optional[np.ndarray] = None  # where the file's photos show, pixel by pixel (Photoshop)
-    photo_ids: list = field(default_factory=list)  # their layer ids
+    pictures: Optional[np.ndarray] = None  # where any pixel layer or smart object shows (Photoshop)
 
 
 # ======================================================================================
@@ -318,7 +318,7 @@ class ProjectPage(QWidget):
         # Photos (launch plan R9): what happens to them, and where they are
         self._photo_mode = fit.DEFAULT_PHOTO_MODE
         self._doc_photos: Optional[np.ndarray] = None  # from the file, pixel by pixel (Photoshop)
-        self._photo_ids: list = []  # their layer ids in the file
+        self._doc_pictures: Optional[np.ndarray] = None  # every pixel layer and smart object (Photoshop)
         self._photo_area: Optional[np.ndarray] = None  # the photos in the picture worked on (None: none)
         self._manual_mask: Optional[np.ndarray] = None
         self._extended: list[rules.PaletteChoice] = []  # palettes with colors added for this file (R8)
@@ -548,7 +548,9 @@ class ProjectPage(QWidget):
         column.addWidget(self.small_toggle, 0, Qt.AlignmentFlag.AlignLeft)
         self.photo_note = small_label()
         column.addWidget(self.photo_note)
-        photos_row = QHBoxLayout()
+        self.photo_row = QWidget()
+        photos_row = QHBoxLayout(self.photo_row)
+        photos_row.setContentsMargins(0, 0, 0, 0)
         photos_row.setSpacing(0)
         photos_row.addWidget(field_label("Photos"))
         photos_row.addSpacing(8)
@@ -559,7 +561,7 @@ class ProjectPage(QWidget):
             button = QPushButton(fit.PHOTO_LABELS[mode])
             button.setCheckable(True)
             button.setProperty("segment", "left" if number == 0 else "right" if number == len(fit.PHOTO_MODES) - 1 else "middle")
-            button.setToolTip(fit.PHOTO_TIPS[mode] + "\nIllustrator and InDesign files keep their placed photos as they are.")
+            button.setToolTip(fit.PHOTO_TIPS[mode])
             button.setAccessibleName(f"Photos: {fit.PHOTO_LABELS[mode]}")
             self.photo_group.addButton(button)
             self.photo_buttons[mode] = button
@@ -567,7 +569,7 @@ class ProjectPage(QWidget):
             button.clicked.connect(lambda _=False, m=mode: self.set_photo_mode(m))
         photos_row.addStretch(1)
         self.photo_buttons[self._photo_mode].setChecked(True)
-        column.addLayout(photos_row)
+        column.addWidget(self.photo_row)
         column.addStretch(1)
         self.side_scroll.setWidget(content)
         side_box.addWidget(self.side_scroll, 1)
@@ -799,7 +801,7 @@ class ProjectPage(QWidget):
         self._set_picture(rgba, name, known, facts)
 
     def _set_picture(
-        self, rgba: Optional[np.ndarray], name: str, known: Optional[list], facts: rules.FileFacts, photos=None, photo_ids=()
+        self, rgba: Optional[np.ndarray], name: str, known: Optional[list], facts: rules.FileFacts, photos=None, pictures=None
     ) -> None:
         self._manual = []
         self._jobs = []
@@ -810,7 +812,7 @@ class ProjectPage(QWidget):
         self.hide_report()
         if rgba is None:
             self._source, self._known, self._upload_name, self._found = None, None, "", []
-            self._doc_photos, self._photo_ids = None, []
+            self._doc_photos = self._doc_pictures = None
             self._before_image = None
             self._ideas = []
             self._analyze()
@@ -819,7 +821,7 @@ class ProjectPage(QWidget):
         self._source = _shrink(rgba)
         self._known, self._upload_name = known, name
         self._doc_photos = fit.scaled_mask(photos, self._source.shape[:2]) if photos is not None else None
-        self._photo_ids = [int(identity) for identity in photo_ids]
+        self._doc_pictures = fit.scaled_mask(pictures, self._source.shape[:2]) if pictures is not None else None
         judged = self._document is not None and getattr(self._document, "photos_judged", False)
         self._found = designer.photo_boxes(self._source, known, judged=judged)
         self._before_image = _qimage(self._source)
@@ -828,7 +830,8 @@ class ProjectPage(QWidget):
 
     def _analyze(self, new_picture: bool = False) -> None:
         """Find the main colors of the picture. Photos never take the color moves (they are kept,
-        turned gray or toned, `set_photo_mode`), and neither do the boxes drawn by hand."""
+        turned gray or toned, `set_photo_mode`), and neither do the boxes drawn by hand. When
+        Photoshop writes the file, every pixel layer and smart object stays (`pictures_stay`)."""
         previous = dict(zip(self._layers.colors, self._jobs)) if self._layers is not None and not new_picture else {}
         if self._source is None:
             self._layers, self._jobs, self._left_out, self._whole, self._everything_left_out = None, [], [], False, False
@@ -840,7 +843,10 @@ class ProjectPage(QWidget):
             automatic = [box for box in boxes if box not in manual]
             self._manual_mask = designer.boxes_mask(shape, manual) if manual else None
             photo: Optional[np.ndarray]
-            if self._doc_photos is not None:
+            if self._layers_stay():
+                # Exactly what Photoshop leaves alone, so no whole-picture guess.
+                photo, self._whole, automatic = (self._doc_pictures.copy() if self._doc_pictures is not None else None), False, []
+            elif self._doc_photos is not None:
                 photo = self._doc_photos.copy()
                 if float(photo.mean()) >= rules.WHOLE_PICTURE:
                     photo, self._whole, automatic = None, True, []
@@ -893,10 +899,9 @@ class ProjectPage(QWidget):
         label = document.name if document.page_count == 1 else f"{document.name}, {document.page_names[page]}"
         known = document.image_boxes(page) if document.kind != "Image" else None
         photos = document.photo_mask(page, rgba.shape[:2])
+        pictures = document.picture_mask(page, rgba.shape[:2])
         self._upload_page = page
-        self._set_picture(
-            rgba, label, known, rules.read_facts(self._upload_path, document, page, rgba, document.name), photos, document.photo_layers(page)
-        )
+        self._set_picture(rgba, label, known, rules.read_facts(self._upload_path, document, page, rgba, document.name), photos, pictures)
         if document.note:
             self.status.emit(document.note, False)
 
@@ -925,12 +930,12 @@ class ProjectPage(QWidget):
                 if progress is not None:
                     progress(0.7, f"Finding the photos in {name}…")
                 photos = document.photo_mask(0, rgba.shape[:2])
-                photo_ids = document.photo_layers(0)
+                pictures = document.picture_mask(0, rgba.shape[:2])
             except Exception:
                 document.close()
                 raise
             label = document.name if document.page_count == 1 else f"{document.name}, {document.page_names[0]}"
-            return _Opened(path, document, rgba, label, known, facts, document.note, photos, photo_ids)
+            return _Opened(path, document, rgba, label, known, facts, document.note, photos, pictures)
         loaded = load_image(path)
         return _Opened(path, None, loaded.rgba, loaded.name, None, rules.read_facts(path, None, 0, loaded.rgba, loaded.name))
 
@@ -943,7 +948,7 @@ class ProjectPage(QWidget):
         self.page_spin.setRange(1, opened.document.page_count if opened.document is not None else 1)
         self.page_spin.setValue(1)
         self._syncing = False
-        self._set_picture(opened.rgba, opened.name, opened.known, opened.facts, opened.photos, opened.photo_ids)
+        self._set_picture(opened.rgba, opened.name, opened.known, opened.facts, opened.photos, opened.pictures)
         message = f"{Path(opened.path).name} is ready. Try palettes on it, then export."
         self.status.emit(f"{message} {opened.note}".strip(), False)
 
@@ -1234,9 +1239,10 @@ class ProjectPage(QWidget):
             return fit.greyscale_image(self._layers.rgba, keep)
         targets = self.targets()
         out = designer.recolor(self._layers, targets)
-        if self._photo_area is not None and self._photo_mode != "keep":
+        mode = self.photo_mode()
+        if self._photo_area is not None and mode != "keep":
             table = tonemap.Table(self._layers.colors, targets)
-            out = fit.tone_photos(out, self._photo_area, self._photo_mode, table.ramp if table.changes else None)
+            out = fit.tone_photos(out, self._photo_area, mode, table.ramp if table.changes else None)
         return out
 
     # ----------------------------------------------------------------------------------
@@ -1244,7 +1250,19 @@ class ProjectPage(QWidget):
     # ----------------------------------------------------------------------------------
 
     def photo_mode(self) -> str:
-        return self._photo_mode
+        """What happens to the photos: always Keep when a design program writes the file."""
+        return "keep" if self.pictures_stay() else self._photo_mode
+
+    def pictures_stay(self) -> bool:
+        """True when a design program writes the export (the user, 2026-11-25: "leave the
+        pictures to Photoshop"). Photoshop changes only shapes, fills, strokes, effects, gradients
+        and text colors; Illustrator and InDesign keep placed photos as they are. The preview
+        then leaves the pictures alone the same way, and the Photos switch is hidden."""
+        return self.app_link() is not None
+
+    def _layers_stay(self) -> bool:
+        """Photoshop writes the file: every pixel layer and smart object stays as it is."""
+        return self.pictures_stay() and self.source_format() in ("psd", "psb")
 
     def set_photo_mode(self, mode: str) -> None:
         """Keep, Greyscale or Palette tones for the photos (`palette_fit.PHOTO_MODES`)."""
@@ -1345,7 +1363,12 @@ class ProjectPage(QWidget):
         share = float(self._photo_area.mean()) if self._photo_area is not None else 0.0
         exact = self._doc_photos is not None or self._known is not None
         covered = self._manual_mask is not None and bool(self._manual_mask.all())
-        self.photo_note.setText(rules.photos_line(share, self._photo_mode, exact, len(self._manual), self._whole, covered))
+        if self.pictures_stay():
+            program = rules.APP_NAMES.get(self.source_format(), "the design program")
+            self.photo_note.setText(rules.pictures_line(share, program, len(self._manual), covered))
+        else:
+            self.photo_note.setText(rules.photos_line(share, self._photo_mode, exact, len(self._manual), self._whole, covered))
+        self.photo_row.setVisible(self._layers is not None and not self.pictures_stay())
         for mode, button in self.photo_buttons.items():
             button.setChecked(mode == self._photo_mode)
         self.contrast_label.setText(rules.contrast_line(roles.text, roles.background) if roles is not None else "Choose a palette to see the contrast.")
@@ -1537,7 +1560,10 @@ class ProjectPage(QWidget):
         """
         self._links = {str(key).lower().lstrip("."): link for key, link in dict(links or {}).items() if link is not None}
         self._link_ok = {key: rules.link_available(link) for key, link in self._links.items()}
-        self._show()
+        if self._source is not None:
+            self._analyze()  # who writes the file decides what the preview leaves alone
+        else:
+            self._show()
 
     def app_link(self) -> Any:
         """The link for the open file's format, when there is one that can be used now."""
@@ -1563,9 +1589,8 @@ class ProjectPage(QWidget):
             [tuple(box) for box in self._manual],
             list(self._layers.blends),
             list(self._layers.flat),
-            photos=self._photo_mode,
+            photos=self.photo_mode(),
             photo_mask=None if self._photo_area is None else self._photo_area.copy(),
-            photo_layers=list(self._photo_ids) if self._doc_photos is not None and self._photo_area is not None else [],
             greyscale=greyscale,
         )
 

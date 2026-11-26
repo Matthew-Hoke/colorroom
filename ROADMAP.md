@@ -8,7 +8,7 @@ what does not yet, and what comes next. It is updated with every release.
 
 | Your file | What you get back | How |
 |---|---|---|
-| Photoshop (`.psd`) with Photoshop installed | The same PSD with new colors on text, shapes, fill layers, gradient maps, gradients and layer effects. Every layer, the size, the resolution and the bit depth are kept | Colorroom asks your Photoshop to make the change and checks every color in the saved file |
+| Photoshop (`.psd`) with Photoshop installed | The same PSD with new colors on text, shapes, fill layers, strokes, gradients and layer effects. Pictures (pixel layers, smart objects) and adjustment layers stay exactly as they are. Every layer, the size, the resolution and the bit depth are kept | Colorroom asks your Photoshop to make the change and checks every color in the saved file |
 | Photoshop (`.psd`) without Photoshop | The same PSD. Pixel layers are recolored in place; when colors come from text, shapes or adjustments, the new colors go on one extra layer on top and your layers stay untouched | Colorroom writes the file itself and checks it |
 | Illustrator (`.ai`) with Illustrator installed | The same `.ai`, still vectors, with the exact HEX on fills, strokes, text, gradients, global and spot swatches | Your Illustrator makes the change; Colorroom checks it |
 | InDesign (`.indd`, `.idml`) with InDesign installed | The same document with its swatches changed, so every frame, text run, tint and gradient follows | Your InDesign makes the change; Colorroom checks it |
