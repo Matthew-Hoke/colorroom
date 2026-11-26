@@ -60,6 +60,7 @@ from ..core.colorspace import contrast_ratio, normalize_hex, readable_text_color
 from ..core.designer import Library, LibraryEntry, NamedPalette, PaletteColor, Project
 from ..core.exporters import PALETTE_FORMATS, palette_text, save_palette
 from . import theme
+from .color_picker import SwatchCombo
 from .widgets import ColorBlock, FlowArea, Panel, field_label, small_label
 
 #: Extra export formats offered on this tab: key -> (menu label, file extension).
@@ -1188,16 +1189,16 @@ class RoleChooser(FlowArea):
         self._variant = 0
         self._overrides: dict[str, str] = {}  # role name -> HEX chosen by hand
         self._syncing = False
-        self.combos: dict[str, QComboBox] = {}
+        self.combos: dict[str, SwatchCombo] = {}
         for name in designer.ROLE_NAMES:
             holder = QWidget()
             box = QHBoxLayout(holder)
             box.setContentsMargins(0, 0, 4, 0)
             box.setSpacing(5)
             box.addWidget(field_label(name))
-            combo = QComboBox()
-            combo.setMinimumWidth(118)
+            combo = SwatchCombo()
             combo.setToolTip(f"Which palette color is the {name.lower()}. Auto lets Colorroom choose.")
+            combo.setAccessibleName(f"{name} color")
             combo.currentIndexChanged.connect(lambda _=0, n=name: self._chosen(n))
             self.combos[name] = combo
             box.addWidget(combo)
@@ -1226,12 +1227,12 @@ class RoleChooser(FlowArea):
         for name, combo in self.combos.items():
             combo.clear()
             chosen = auto.as_dict()[name] if auto is not None else ""
-            combo.addItem(f"Auto  {chosen}".strip(), "")
+            combo.add_choice("Auto", "", chosen or None, "Let Colorroom choose", hint="Colorroom's choice")
+            held = designer.role_of_each(self._colors, self.roles())
             for position, color in enumerate(self._colors):
                 label = self._names[position] if position < len(self._names) and self._names[position] else color
-                swatch = QPixmap(14, 14)
-                swatch.fill(QColor(color))
-                combo.addItem(QIcon(swatch), label, color)
+                roles = ", ".join(held.get(color, []))
+                combo.add_choice(label, color, color, "Palette colors", hint=f"Now: {roles}" if roles else "")
             combo.setCurrentIndex(max(0, combo.findData(self._overrides.get(name, ""))))
             combo.setEnabled(bool(self._colors))
         self._syncing = False

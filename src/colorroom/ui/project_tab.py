@@ -25,7 +25,7 @@ Plain methods for tests sit beside every dialog: `load_upload` (open a file now)
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Mapping, Optional
 
@@ -34,7 +34,6 @@ from PySide6.QtCore import QPointF, QRectF, QSize, Qt, QThreadPool, QUrl, Signal
 from PySide6.QtGui import QColor, QDesktopServices, QFontMetrics, QGuiApplication, QImage, QKeySequence, QPainter, QPainterPath, QPen, QShortcut
 from PySide6.QtWidgets import (
     QButtonGroup,
-    QCheckBox,
     QComboBox,
     QFileDialog,
     QFrame,
@@ -52,7 +51,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ..core import designer, documents, file_export
+from ..core import designer, documents, file_export, tonemap
+from ..core import palette_fit as fit
 from ..core import project as rules
 from ..core.designer import Library, Project
 from ..core.exporters import save_palette
@@ -62,11 +62,13 @@ from ..core.sample import SAMPLE_NAME, sample_image
 from . import theme
 from .image_view import qimage_to_rgba
 from .studio import RoleChooser, strip_icon
+from .color_picker import ClickBlock, CopyHex, SwatchCombo
 from .tasks import Task
 from .widgets import Chip, ColorBlock, FlowArea, field_label, heading, refresh_style, small_label
 
 KEEP = "Keep"
 SHADING = "Shading"  # the role menu's word for designer.BLEND
+BY_TONE = "By tone"  # the role menu's word for palette_fit.TONE
 UPLOAD_LIMIT = 1100  # longest side of the picture worked on, in pixels (exports use the full size)
 
 
@@ -104,6 +106,8 @@ class _Opened:
     known: Optional[list]
     facts: rules.FileFacts
     note: str = ""
+    photos: Optional[np.ndarray] = None  # where the file's photos show, pixel by pixel (Photoshop)
+    photo_ids: list = field(default_factory=list)  # their layer ids
 
 
 # ======================================================================================
@@ -289,6 +293,7 @@ class ProjectPage(QWidget):
     busy = Signal(bool)  # a file is being opened or saved in the background
     progress = Signal(float, str)  # how far that work is
     paletteRequested = Signal()  # the person wants to edit palettes on the My palette tab
+    paletteShown = Signal()  # the palette being tried changed (the window's palette bar follows it)
 
     def __init__(self, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
@@ -310,6 +315,15 @@ class ProjectPage(QWidget):
         self._left_out: list = []  # every area left alone right now
         self._whole = False  # the photo areas found covered the whole picture and were dropped
         self._everything_left_out = False
+        # Photos (launch plan R9): what happens to them, and where they are
+        self._photo_mode = fit.DEFAULT_PHOTO_MODE
+        self._doc_photos: Optional[np.ndarray] = None  # from the file, pixel by pixel (Photoshop)
+        self._photo_ids: list = []  # their layer ids in the file
+        self._photo_area: Optional[np.ndarray] = None  # the photos in the picture worked on (None: none)
+        self._manual_mask: Optional[np.ndarray] = None
+        self._extended: list[rules.PaletteChoice] = []  # palettes with colors added for this file (R8)
+        self._needs_key: tuple = ()
+        self._grey = False  # the Greyscale view (R10)
         self._document: Optional[documents.Document] = None
         self._jobs: list[str] = []  # for each main color: a role name, or "" to keep it
         self._upload_name = ""
@@ -333,8 +347,8 @@ class ProjectPage(QWidget):
         self._syncing = False
         self._shown_swatches: tuple = ()
         self.mapping_table: Optional[QWidget] = None
-        self.map_combos: list[QComboBox] = []
-        self._results: list[tuple[ColorBlock, QLabel]] = []
+        self.map_combos: list[SwatchCombo] = []
+        self._results: list[tuple[ClickBlock, CopyHex]] = []
         self._small_rows: list[list[QWidget]] = []
         self._build()
         self._show()
@@ -435,15 +449,21 @@ class ProjectPage(QWidget):
         tools.setSpacing(0)
         self.before_button = QPushButton("Before")
         self.after_button = QPushButton("After")
+        self.grey_button = QPushButton("Greyscale")
         self.before_button.setProperty("segment", "left")
-        self.after_button.setProperty("segment", "right")
+        self.after_button.setProperty("segment", "middle")
+        self.grey_button.setProperty("segment", "right")
         self.view_group = QButtonGroup(self)
         self.view_group.setExclusive(True)
-        for button in (self.before_button, self.after_button):
+        for button in (self.before_button, self.after_button, self.grey_button):
             button.setCheckable(True)
             button.setToolTip("Compare with the original (\\ key). Your choices stay as they are.")
             self.view_group.addButton(button)
             tools.addWidget(button)
+        self.grey_button.setToolTip(
+            "Your design in gray, each color at its own lightness: vectors, text, gradients and shapes. "
+            "Photos are left out. Export a greyscale copy from the Export menu."
+        )
         self.after_button.setChecked(True)
         tools.addStretch(1)
         self.more_button = QPushButton("More  ▾")
@@ -490,6 +510,20 @@ class ProjectPage(QWidget):
         column.addLayout(picker)
         self.swatches = FlowArea(5)
         column.addWidget(self.swatches)
+        self.needs_box = QFrame()
+        self.needs_box.setObjectName("card")
+        needs = QVBoxLayout(self.needs_box)
+        needs.setContentsMargins(10, 8, 10, 8)
+        needs.setSpacing(6)
+        self.needs_label = small_label()
+        needs.addWidget(self.needs_label)
+        self.extras_holder = QVBoxLayout()
+        self.extras_holder.setSpacing(6)
+        needs.addLayout(self.extras_holder)
+        self.extra_rows: list[QWidget] = []
+        self.extra_buttons: list[QPushButton] = []
+        self.needs_box.hide()
+        column.addWidget(self.needs_box)
         links = FlowArea(4)
         self.role_chooser = RoleChooser(inline_buttons=False)
         self.swap_button = self.role_chooser.swap_button
@@ -514,12 +548,26 @@ class ProjectPage(QWidget):
         column.addWidget(self.small_toggle, 0, Qt.AlignmentFlag.AlignLeft)
         self.photo_note = small_label()
         column.addWidget(self.photo_note)
-        self.change_photos = QCheckBox("Change photos too")
-        self.change_photos.setToolTip(
-            "Off: photos and placed pictures keep their colors, and only flat color, shapes and text change.\n"
-            "On: everything in the picture is recolored."
-        )
-        column.addWidget(self.change_photos)
+        photos_row = QHBoxLayout()
+        photos_row.setSpacing(0)
+        photos_row.addWidget(field_label("Photos"))
+        photos_row.addSpacing(8)
+        self.photo_group = QButtonGroup(self)
+        self.photo_group.setExclusive(True)
+        self.photo_buttons: dict[str, QPushButton] = {}
+        for number, mode in enumerate(fit.PHOTO_MODES):
+            button = QPushButton(fit.PHOTO_LABELS[mode])
+            button.setCheckable(True)
+            button.setProperty("segment", "left" if number == 0 else "right" if number == len(fit.PHOTO_MODES) - 1 else "middle")
+            button.setToolTip(fit.PHOTO_TIPS[mode] + "\nIllustrator and InDesign files keep their placed photos as they are.")
+            button.setAccessibleName(f"Photos: {fit.PHOTO_LABELS[mode]}")
+            self.photo_group.addButton(button)
+            self.photo_buttons[mode] = button
+            photos_row.addWidget(button)
+            button.clicked.connect(lambda _=False, m=mode: self.set_photo_mode(m))
+        photos_row.addStretch(1)
+        self.photo_buttons[self._photo_mode].setChecked(True)
+        column.addLayout(photos_row)
         column.addStretch(1)
         self.side_scroll.setWidget(content)
         side_box.addWidget(self.side_scroll, 1)
@@ -569,6 +617,7 @@ class ProjectPage(QWidget):
         self.page_spin.valueChanged.connect(lambda value: self.show_page(value - 1))
         self.before_button.clicked.connect(lambda: self.set_before(True))
         self.after_button.clicked.connect(lambda: self.set_before(False))
+        self.grey_button.clicked.connect(lambda: self.set_greyscale(True))
         self.leave_area_action.triggered.connect(self._explain_boxes)
         self.forget_boxes_action.triggered.connect(self.forget_boxes)
         self.keep_all_action.triggered.connect(self.keep_all)
@@ -580,7 +629,6 @@ class ProjectPage(QWidget):
         self.role_chooser.changed.connect(self._roles_changed)
         self.roles_toggle.toggled.connect(self._toggle_roles)
         self.small_toggle.clicked.connect(self._toggle_small)
-        self.change_photos.toggled.connect(lambda _on: self._analyze())
         self.export_button.clicked.connect(self.export_primary)
 
     def _build_report_card(self) -> None:
@@ -638,7 +686,7 @@ class ProjectPage(QWidget):
 
     def _refresh_choices(self, new_picture: bool = False) -> None:
         """Rebuild the picker; keep the chosen palette, or start a new picture on the starter."""
-        self._choices = rules.palette_choices(self._project, self._library, self._ideas)
+        self._choices = rules.palette_choices(self._project, self._library, [*self._extended, *self._ideas])
         keys = {choice.key for choice in self._choices}
         current = self._choice()
         starter = (new_picture and (current is None or current.from_file)) or (self._choice_key not in keys and self._layers is not None)
@@ -750,14 +798,19 @@ class ProjectPage(QWidget):
         facts = rules.read_facts("", None, 0, rgba, name) if rgba is not None else rules.FileFacts("")
         self._set_picture(rgba, name, known, facts)
 
-    def _set_picture(self, rgba: Optional[np.ndarray], name: str, known: Optional[list], facts: rules.FileFacts) -> None:
+    def _set_picture(
+        self, rgba: Optional[np.ndarray], name: str, known: Optional[list], facts: rules.FileFacts, photos=None, photo_ids=()
+    ) -> None:
         self._manual = []
         self._jobs = []
         self._before = False
+        self._grey = False
         self._facts = facts
+        self._extended = []
         self.hide_report()
         if rgba is None:
             self._source, self._known, self._upload_name, self._found = None, None, "", []
+            self._doc_photos, self._photo_ids = None, []
             self._before_image = None
             self._ideas = []
             self._analyze()
@@ -765,26 +818,49 @@ class ProjectPage(QWidget):
             return
         self._source = _shrink(rgba)
         self._known, self._upload_name = known, name
-        self._found = designer.photo_boxes(self._source, known)
+        self._doc_photos = fit.scaled_mask(photos, self._source.shape[:2]) if photos is not None else None
+        self._photo_ids = [int(identity) for identity in photo_ids]
+        judged = self._document is not None and getattr(self._document, "photos_judged", False)
+        self._found = designer.photo_boxes(self._source, known, judged=judged)
         self._before_image = _qimage(self._source)
         self.empty_message.hide()
         self._analyze(new_picture=True)
 
     def _analyze(self, new_picture: bool = False) -> None:
-        """Find the main colors of the picture, leaving photo areas alone unless asked not to."""
+        """Find the main colors of the picture. Photos never take the color moves (they are kept,
+        turned gray or toned, `set_photo_mode`), and neither do the boxes drawn by hand."""
         previous = dict(zip(self._layers.colors, self._jobs)) if self._layers is not None and not new_picture else {}
         if self._source is None:
             self._layers, self._jobs, self._left_out, self._whole, self._everything_left_out = None, [], [], False, False
+            self._photo_area = self._manual_mask = None
         else:
             shape = self._source.shape[:2]
-            self._left_out, self._whole = rules.leave_out(shape, self._found, self._manual, self.change_photos.isChecked(), self._known)
-            mask = designer.boxes_mask(shape, self._left_out) if self._left_out else None
+            manual = [tuple(box) for box in self._manual]
+            boxes, self._whole = rules.leave_out(shape, self._found, manual, False, self._known)
+            automatic = [box for box in boxes if box not in manual]
+            self._manual_mask = designer.boxes_mask(shape, manual) if manual else None
+            photo: Optional[np.ndarray]
+            if self._doc_photos is not None:
+                photo = self._doc_photos.copy()
+                if float(photo.mean()) >= rules.WHOLE_PICTURE:
+                    photo, self._whole, automatic = None, True, []
+            else:
+                photo = designer.boxes_mask(shape, automatic) if automatic else None
+            if photo is not None and self._manual_mask is not None:
+                photo &= ~self._manual_mask
+            self._photo_area = photo if photo is not None and photo.any() else None
+            self._left_out = manual + automatic
+            mask = self._manual_mask
+            if self._photo_area is not None:
+                mask = self._photo_area if mask is None else (mask | self._photo_area)
             self._everything_left_out = mask is not None and bool(mask.all())
-            self._layers = designer.find_layers(self._source, exclude=mask)
-            suggested = designer.suggest_targets(self._layers, designer.assign_roles(["#FFFFFF", "#000000"]))
+            self._layers = designer.find_layers(self._source, count=fit.MAIN_COLORS, exclude=mask)
+            suggested = fit.suggest_jobs(self._layers, designer.assign_roles(["#FFFFFF", "#000000"]))
             if new_picture:
                 self._jobs = suggested
-                self._ideas = rules.ideas_from_file(self._layers.colors, suggested)
+                # Ideas from the file's color groups only: shading and specks follow their ends anyway.
+                groups = sorted(fit.color_groups(self._layers)) or list(range(len(self._layers.colors)))
+                self._ideas = rules.ideas_from_file([self._layers.colors[i] for i in groups], [suggested[i] for i in groups])
                 self.role_chooser.set_variant(rules.starting_variant(self._layers.colors))
                 self._refresh_choices(new_picture=True)
             else:
@@ -794,7 +870,8 @@ class ProjectPage(QWidget):
                     near = min(previous, key=lambda old: designer.oklab_distance(old, color), default=None)
                     jobs.append(previous[near] if near is not None and designer.oklab_distance(near, color) < 0.03 else guess)
                 self._jobs = jobs
-        self.canvas.set_left_out(self._left_out)
+        self.canvas.set_left_out([tuple(box) for box in self._manual])
+        self._needs_key = ()
         self._build_mapping()
         self._show()
 
@@ -815,8 +892,11 @@ class ProjectPage(QWidget):
             return
         label = document.name if document.page_count == 1 else f"{document.name}, {document.page_names[page]}"
         known = document.image_boxes(page) if document.kind != "Image" else None
+        photos = document.photo_mask(page, rgba.shape[:2])
         self._upload_page = page
-        self._set_picture(rgba, label, known, rules.read_facts(self._upload_path, document, page, rgba, document.name))
+        self._set_picture(
+            rgba, label, known, rules.read_facts(self._upload_path, document, page, rgba, document.name), photos, document.photo_layers(page)
+        )
         if document.note:
             self.status.emit(document.note, False)
 
@@ -842,11 +922,15 @@ class ProjectPage(QWidget):
                 rgba = document.render(0, UPLOAD_LIMIT)
                 known = document.image_boxes(0) if document.kind != "Image" else None
                 facts = rules.read_facts(path, document, 0, rgba, name)
+                if progress is not None:
+                    progress(0.7, f"Finding the photos in {name}…")
+                photos = document.photo_mask(0, rgba.shape[:2])
+                photo_ids = document.photo_layers(0)
             except Exception:
                 document.close()
                 raise
             label = document.name if document.page_count == 1 else f"{document.name}, {document.page_names[0]}"
-            return _Opened(path, document, rgba, label, known, facts, document.note)
+            return _Opened(path, document, rgba, label, known, facts, document.note, photos, photo_ids)
         loaded = load_image(path)
         return _Opened(path, None, loaded.rgba, loaded.name, None, rules.read_facts(path, None, 0, loaded.rgba, loaded.name))
 
@@ -859,7 +943,7 @@ class ProjectPage(QWidget):
         self.page_spin.setRange(1, opened.document.page_count if opened.document is not None else 1)
         self.page_spin.setValue(1)
         self._syncing = False
-        self._set_picture(opened.rgba, opened.name, opened.known, opened.facts)
+        self._set_picture(opened.rgba, opened.name, opened.known, opened.facts, opened.photos, opened.photo_ids)
         message = f"{Path(opened.path).name} is ready. Try palettes on it, then export."
         self.status.emit(f"{message} {opened.note}".strip(), False)
 
@@ -962,14 +1046,14 @@ class ProjectPage(QWidget):
 
     def set_job(self, position: int, job: str) -> None:
         """Choose what replaces one main color of the file: a role name, or "" to keep it."""
-        if 0 <= position < len(self._jobs) and (job == "" or job in designer.ROLE_NAMES or job == designer.BLEND):
-            self._jobs[position] = job
+        if 0 <= position < len(self._jobs) and fit.is_job(job):
+            self._jobs[position] = job.upper() if job.startswith("#") else job
             self._sync_combos()
             self._show()
 
     def suggest_jobs(self) -> None:
         if self._layers is not None:
-            self._jobs = designer.suggest_targets(self._layers, self.roles() or designer.assign_roles(["#FFFFFF", "#000000"]))
+            self._jobs = fit.suggest_jobs(self._layers, self.roles() or designer.assign_roles(["#FFFFFF", "#000000"]))
             self._sync_combos()
             self._show()
 
@@ -983,8 +1067,47 @@ class ProjectPage(QWidget):
     def _sync_combos(self) -> None:
         self._syncing = True
         for combo, job in zip(self.map_combos, self._jobs):
-            combo.setCurrentIndex(max(0, combo.findData(job)))
+            combo.setCurrentIndex(max(0, combo.findData(job if combo.findData(job) >= 0 else fit.TONE)))
         self._syncing = False
+
+    def _tone_colors(self, table: dict) -> list:
+        """For each file color, the palette color By tone would give it right now."""
+        if self._layers is None:
+            return []
+        colors, shares = self._layers.colors, self._layers.shares
+        result = []
+        for position in range(len(self._jobs)):
+            jobs = list(self._jobs)
+            jobs[position] = fit.TONE
+            result.append(fit.resolve_jobs(colors, shares, jobs, table, self._colors)[position] or None)
+        return result
+
+    def _fill_row(self, combo: SwatchCombo, position: int, targets: list, table: dict, tones: Optional[list] = None) -> None:
+        """The choices of one file color, each with the color it gives right now."""
+        assert self._layers is not None
+        color = self._layers.colors[position]
+        target = targets[position] if position < len(targets) else None
+        job = self._jobs[position]
+        blend = next((b for b in self._layers.blends if b.index == position), None)
+        combo.blockSignals(True)
+        combo.clear()
+        combo.add_choice(KEEP, "", color, "Follow", hint="Stays as it is")
+        if blend is not None:  # an in-between shade: it can follow the two colors at its ends
+            combo.add_choice(SHADING, designer.BLEND, target if job == designer.BLEND and target else color, "Follow", hint="Stays between its two ends")
+        tone = target if job == fit.TONE or (job.startswith("#") and job not in self._colors) else None
+        if tone is None and tones is not None and position < len(tones):
+            tone = tones[position]
+        combo.add_choice(BY_TONE, fit.TONE, tone, "Follow", hint="A palette color as light or dark as this one")
+        for name in designer.ROLE_NAMES:
+            combo.add_choice(name, name, table.get(name), "Roles")
+        for spot, value in enumerate(self._colors):
+            label = self._names[spot] if spot < len(self._names) and self._names[spot] else value
+            roles = [name for name in designer.ROLE_NAMES if table.get(name) == value]
+            combo.add_choice(label, value, value, "Palette colors", hint=", ".join(roles))
+        wanted = job if combo.findData(job) >= 0 else fit.TONE
+        combo.setCurrentIndex(max(0, combo.findData(wanted)))
+        combo.blockSignals(False)
+        combo.update()
 
     def _build_mapping(self) -> None:
         if self.mapping_table is not None:
@@ -1014,23 +1137,19 @@ class ProjectPage(QWidget):
             block.set_color(color)
             covers = f"{color} covers {share * 100:.0f}% of the picture" if share >= 0.005 else f"{color} (a small detail)"
             block.setToolTip(covers)
-            code = QLabel(color)
-            code.setFont(mono)
+            code = CopyHex(color)
             code.setMinimumWidth(hex_width)  # a HEX code is never cut short
+            code.copied.connect(self.notify.emit)
             amount = QLabel(f"{share * 100:.0f}%" if share >= 0.005 else "<1%")
             amount.setProperty("small", True)
             amount.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
             amount.setMinimumWidth(QFontMetrics(theme.small_font(9)).horizontalAdvance("100%") + 4)
-            combo = QComboBox()
-            combo.addItem(KEEP, "")
+            combo = SwatchCombo(show_hex=False)
+            combo.setAccessibleName(f"What {color} becomes")
             blend = next((b for b in self._layers.blends if b.index == position), None)
-            if blend is not None:  # an in-between shade: it can follow the two colors at its ends
-                combo.addItem(SHADING, designer.BLEND)
-            for name in designer.ROLE_NAMES:
-                combo.addItem(name, name)
-            combo.setCurrentIndex(max(0, combo.findData(self._jobs[position])))
             combo.setToolTip(
-                f"Which palette role replaces {color}. Keep leaves it as it is."
+                f"What replaces {color}: a role, any palette color, or By tone (a palette color as light or dark). "
+                "Keep leaves it as it is. You can also click the color on the right."
                 + (
                     f" {color} is shading between {self._layers.colors[blend.low]} and {self._layers.colors[blend.high]}:"
                     " Shading keeps it between whatever those two become, so soft shading stays smooth."
@@ -1042,10 +1161,12 @@ class ProjectPage(QWidget):
             combo.currentIndexChanged.connect(lambda _=0, p=position, c=combo: self._job_chosen(p, c))
             arrow = QLabel("→")
             arrow.setProperty("small", True)
-            result = ColorBlock(22)
-            result_code = QLabel()
-            result_code.setFont(mono)
+            result = ClickBlock(22)
+            result.setToolTip("Click to choose another palette color")
+            result.clicked.connect(combo.showPopup)
+            result_code = CopyHex()
             result_code.setMinimumWidth(hex_width)
+            result_code.copied.connect(self.notify.emit)
             widgets = [block, code, amount, combo, arrow, result, result_code]
             for column, widget in enumerate(widgets):
                 grid.addWidget(widget, row, column)
@@ -1054,6 +1175,12 @@ class ProjectPage(QWidget):
             self.map_combos.append(combo)
             self._results.append((result, result_code))
         grid.setColumnStretch(3, 1)
+        roles = self.roles()
+        table_of_roles = roles.as_dict() if roles is not None else {}
+        targets = self.targets()
+        tones = self._tone_colors(table_of_roles)
+        for position, combo in enumerate(self.map_combos):
+            self._fill_row(combo, position, targets, table_of_roles, tones)
         self._syncing = False
         self.mapping_holder.addWidget(table)
         self.mapping_table = table
@@ -1077,6 +1204,14 @@ class ProjectPage(QWidget):
             self._jobs[position] = combo.currentData() or ""
             self._show()
 
+    def resolved_jobs(self) -> list[str]:
+        """The jobs with By tone worked out for the palette in use (a palette HEX each)."""
+        if self._layers is None:
+            return []
+        roles = self.roles()
+        table = roles.as_dict() if roles is not None else {}
+        return fit.resolve_jobs(self._layers.colors, self._layers.shares, self._jobs, table, self._colors)
+
     def targets(self) -> list[Optional[str]]:
         """What each main color becomes (None keeps it)."""
         if self._layers is None:
@@ -1085,13 +1220,53 @@ class ProjectPage(QWidget):
             return [None] * len(self._layers.colors)
         roles = self.roles()
         table = roles.as_dict() if roles is not None else {}
-        return designer.job_targets(self._layers.colors, self._jobs, table, self._layers.blends)
+        return designer.job_targets(self._layers.colors, self.resolved_jobs(), table, self._layers.blends)
 
     def recolored(self) -> Optional[np.ndarray]:
-        """The picture with the chosen roles applied (RGBA), or None when no file is open."""
+        """The picture as the export will be (RGBA), or None when no file is open: the color moves,
+        then the photos kept, turned gray or toned. In the Greyscale view: the design in gray."""
         if self._layers is None:
             return None
-        return designer.recolor(self._layers, self.targets())
+        if self._grey:
+            keep = self._photo_area
+            if self._manual_mask is not None:
+                keep = self._manual_mask if keep is None else (keep | self._manual_mask)
+            return fit.greyscale_image(self._layers.rgba, keep)
+        targets = self.targets()
+        out = designer.recolor(self._layers, targets)
+        if self._photo_area is not None and self._photo_mode != "keep":
+            table = tonemap.Table(self._layers.colors, targets)
+            out = fit.tone_photos(out, self._photo_area, self._photo_mode, table.ramp if table.changes else None)
+        return out
+
+    # ----------------------------------------------------------------------------------
+    # Photos and gray (launch plan R9, R10)
+    # ----------------------------------------------------------------------------------
+
+    def photo_mode(self) -> str:
+        return self._photo_mode
+
+    def set_photo_mode(self, mode: str) -> None:
+        """Keep, Greyscale or Palette tones for the photos (`palette_fit.PHOTO_MODES`)."""
+        if mode not in fit.PHOTO_MODES:
+            return
+        self._photo_mode = mode
+        self.photo_buttons[mode].setChecked(True)
+        self._show()
+
+    def photo_area(self) -> Optional[np.ndarray]:
+        """Where the photos are in the picture worked on (None: no photos)."""
+        return None if self._photo_area is None else self._photo_area.copy()
+
+    def showing_greyscale(self) -> bool:
+        return self._grey
+
+    def set_greyscale(self, on: bool) -> None:
+        """Show the design in gray (True) or go back to the result (False). Nothing is changed."""
+        self._grey = bool(on) and self._layers is not None
+        if self._grey:
+            self._before = False
+        self._show()
 
     # ----------------------------------------------------------------------------------
     # Photo areas
@@ -1126,6 +1301,7 @@ class ProjectPage(QWidget):
     def set_before(self, before: bool) -> None:
         """Show the original (True) or the result (False). No choice is changed."""
         self._before = bool(before) and self._layers is not None
+        self._grey = False
         self._show()
 
     def toggle_before_after(self) -> None:
@@ -1159,17 +1335,19 @@ class ProjectPage(QWidget):
         several = self._document is not None and self._document.page_count > 1
         self.page_label.setVisible(several)
         self.page_spin.setVisible(several)
-        self.before_button.setChecked(self._before)
-        self.after_button.setChecked(not self._before)
-        self.canvas.set_picture(self._before_image if self._before else _qimage(self.recolored()))
+        self.before_button.setChecked(self._before and not self._grey)
+        self.after_button.setChecked(not self._before and not self._grey)
+        self.grey_button.setChecked(self._grey)
+        self.canvas.set_picture(self._before_image if self._before and not self._grey else _qimage(self.recolored()))
         self._show_swatches()
+        self._show_needs()
         self._show_results(roles)
-        share = float(designer.boxes_mask(self._source.shape[:2], self._left_out).mean()) if self._left_out else 0.0
-        exact = self._known is not None
-        self.photo_note.setText(
-            rules.photo_line(share, len(self._left_out), exact, bool(self._manual), self.change_photos.isChecked(), self._whole)
-        )
-        self.change_photos.setEnabled(True)
+        share = float(self._photo_area.mean()) if self._photo_area is not None else 0.0
+        exact = self._doc_photos is not None or self._known is not None
+        covered = self._manual_mask is not None and bool(self._manual_mask.all())
+        self.photo_note.setText(rules.photos_line(share, self._photo_mode, exact, len(self._manual), self._whole, covered))
+        for mode, button in self.photo_buttons.items():
+            button.setChecked(mode == self._photo_mode)
         self.contrast_label.setText(rules.contrast_line(roles.text, roles.background) if roles is not None else "Choose a palette to see the contrast.")
         source, app = self.source_format(), self.app_found()
         self.accuracy_label.setText(rules.accuracy_line(source, app))
@@ -1184,6 +1362,7 @@ class ProjectPage(QWidget):
         if shown == self._shown_swatches:
             return
         self._shown_swatches = shown
+        self.paletteShown.emit()
         self.swatches.clear()
         for position, color in enumerate(self._colors):
             name = self._names[position] if position < len(self._names) else ""
@@ -1198,13 +1377,91 @@ class ProjectPage(QWidget):
 
     def _show_results(self, roles: Optional[designer.Roles]) -> None:
         targets = self.targets()
+        table = roles.as_dict() if roles is not None else {}
+        tones = self._tone_colors(table)
+        self._syncing = True
+        for position, combo in enumerate(self.map_combos):
+            self._fill_row(combo, position, targets, table, tones)
+        self._syncing = False
         for (block, code), color, target in zip(self._results, self._layers.colors, targets):
             final = target or color
             block.set_color(final)
             code.setText(final)
             code.setProperty("small", not target)
-            block.setToolTip(f"{color} becomes {final}" if target else f"{color} keeps its color")
+            if target:
+                block.setToolTip(f"{color} becomes {final}. Click to choose another palette color.")
+            else:
+                block.setToolTip(f"{color} keeps its color. Click to choose a palette color.")
             refresh_style(code)
+
+    # ----------------------------------------------------------------------------------
+    # Enough colors (launch plan R8)
+    # ----------------------------------------------------------------------------------
+
+    def needs(self) -> fit.Needs:
+        return fit.needs(self._layers, self._colors)
+
+    def extras(self) -> list[fit.Extras]:
+        """The sets of extra colors offered for the open file and palette."""
+        need = self.needs()
+        return fit.suggest_extras(self._colors, self._layers, need.missing) if need.missing else []
+
+    def _show_needs(self) -> None:
+        key = (tuple(self._colors), id(self._layers))
+        if key == self._needs_key:
+            return
+        self._needs_key = key
+        for row in self.extra_rows:
+            row.hide()
+            row.deleteLater()
+        self.extra_rows, self.extra_buttons = [], []
+        need = self.needs()
+        line = need.line()
+        self.needs_label.setText(line)
+        self.needs_box.setVisible(bool(line) and bool(self._colors))
+        self.needs_box.setProperty("problem", False)
+        for extras in self.extras():
+            row = QWidget()
+            box = QHBoxLayout(row)
+            box.setContentsMargins(0, 0, 0, 0)
+            box.setSpacing(4)
+            name = QLabel(extras.label)
+            name.setProperty("strong", True)
+            name.setToolTip(extras.why)
+            box.addWidget(name)
+            box.addSpacing(4)
+            for color in extras.colors:
+                chip = ClickBlock(18)
+                chip.set_color(color)
+                chip.setToolTip(f"{color}\nClick to copy")
+                chip.clicked.connect(lambda c=color: self._copy_hex(c))
+                box.addWidget(chip)
+            box.addStretch(1)
+            add = QPushButton("Add")
+            add.setToolTip(f"Add these {len(extras.colors)} colors to a copy of this palette. {extras.why}")
+            add.clicked.connect(lambda _=False, e=extras: self.add_extras(e))
+            box.addWidget(add)
+            self.extras_holder.addWidget(row)
+            self.extra_rows.append(row)
+            self.extra_buttons.append(add)
+
+    def add_extras(self, extras: fit.Extras) -> Optional[str]:
+        """Try the palette with these extra colors: a new entry "… + N" in the picker. Returns its key."""
+        base = self._choice()
+        if base is None or not extras.colors:
+            return None
+        colors = list(dict.fromkeys([*base.colors, *extras.colors]))
+        names = [*(list(base.names) + [""] * len(base.colors))[: len(base.colors)], *[""] * (len(colors) - len(base.colors))]
+        label = base.label.removeprefix("★ ").strip()
+        key = f"extended:{len(self._extended) + 1}"
+        self._extended.append(rules.PaletteChoice(key, f"{label} + {len(colors) - len(base.colors)}", tuple(colors), tuple(names), rules.EXTENDED))
+        overrides = self.overrides()
+        self._refresh_choices()
+        self.choose_palette(key)
+        self.role_chooser.set_overrides(overrides)
+        self._show()
+        self.notify.emit(f"Added {len(colors) - len(base.colors)} colors. Each part of the file can now get its own.")
+        return key
 
     def _export_tip(self, source: str, app: bool) -> str:
         if app:
@@ -1224,6 +1481,10 @@ class ProjectPage(QWidget):
         for key in others:
             action = menu.addAction(f"Export as {file_export.SHORT_NAMES[key]}…  ({file_export.label(key, source)})")
             action.triggered.connect(lambda _=False, k=key: self.export_file_dialog(k))
+        grey = menu.addAction("Export greyscale copy…")
+        grey.setToolTip("The same file with every color in gray by its lightness; photos stay as they are.")
+        grey.setEnabled(app or source != "indd")
+        grey.triggered.connect(self.export_greyscale)
         menu.addSeparator()
         swatches = menu.addAction("Export palette swatches (.ase)…")
         swatches.setEnabled(bool(self._colors))
@@ -1294,12 +1555,30 @@ class ProjectPage(QWidget):
         """The formats Colorroom itself writes for this file; the first is the one it came in."""
         return rules.export_formats(self.source_format())
 
-    def _recipe(self) -> file_export.Recipe:
+    def _recipe(self, greyscale: bool = False) -> file_export.Recipe:
+        assert self._layers is not None
         return file_export.Recipe(
-            list(self._layers.colors), self.targets(), list(self._left_out), list(self._layers.blends), list(self._layers.flat)
+            list(self._layers.colors),
+            self.targets(),
+            [tuple(box) for box in self._manual],
+            list(self._layers.blends),
+            list(self._layers.flat),
+            photos=self._photo_mode,
+            photo_mask=None if self._photo_area is None else self._photo_area.copy(),
+            photo_layers=list(self._photo_ids) if self._doc_photos is not None and self._photo_area is not None else [],
+            greyscale=greyscale,
         )
 
-    def _export_work(self, path, key: Optional[str] = None):
+    def export_greyscale(self) -> None:
+        """Export greyscale copy… (R10): the program writes it, or Colorroom asks where."""
+        if self._layers is None or self._export_tasks:
+            return
+        if self.app_found():
+            self.export_with_app(greyscale=True)
+        elif self.source_format() != "indd":
+            self.export_file_dialog(greyscale=True)
+
+    def _export_work(self, path, key: Optional[str] = None, greyscale: bool = False):
         """(target, work): `work(progress, cancelled)` saves the file and returns its report."""
         formats = self.export_formats()
         target = Path(str(path))
@@ -1310,7 +1589,7 @@ class ProjectPage(QWidget):
             key = formats[0]
         if typed != key:
             target = target.with_name(target.name + file_export.FORMATS[key][1])
-        recipe = self._recipe()
+        recipe = self._recipe(greyscale)
         source, page = self._upload_path, self._upload_page
         fallback = None if source else self._source
 
@@ -1319,11 +1598,12 @@ class ProjectPage(QWidget):
 
         return target, work
 
-    def export_file(self, path, key: Optional[str] = None):
-        """Save the recolored file to `path` now (the format follows its ending, or `key`)."""
+    def export_file(self, path, key: Optional[str] = None, greyscale: bool = False):
+        """Save the recolored file to `path` now (the format follows its ending, or `key`);
+        `greyscale` saves the greyscale copy instead."""
         if self._layers is None:
             return None
-        _, work = self._export_work(path, key)
+        _, work = self._export_work(path, key, greyscale)
         try:
             report = work()
         except ImageError as error:
@@ -1341,7 +1621,7 @@ class ProjectPage(QWidget):
         elif self.source_format() != "indd":
             self.export_file_dialog()
 
-    def export_file_dialog(self, key: Optional[str] = None) -> None:
+    def export_file_dialog(self, key: Optional[str] = None, greyscale: bool = False) -> None:
         if self._layers is None or self._export_tasks:
             return
         source = file_export.source_format(self._upload_path)
@@ -1350,19 +1630,18 @@ class ProjectPage(QWidget):
         patterns = {"jpg": "*.jpg *.jpeg", "tiff": "*.tif *.tiff"}
         filters = {key: f"{file_export.label(key, source)} ({patterns.get(key, '*' + file_export.FORMATS[key][1])})" for key in formats}
         order = [first, *(key for key in formats if key != first)]
-        start = file_export.default_target(self._upload_path, first, self.last_dir)
-        path, chosen = QFileDialog.getSaveFileName(
-            self, "Export the recolored file", str(start), ";;".join(filters[key] for key in order), filters[first]
-        )
+        start = file_export.default_target(self._upload_path, first, self.last_dir, "Grey" if greyscale else "")
+        title = "Export a greyscale copy" if greyscale else "Export the recolored file"
+        path, chosen = QFileDialog.getSaveFileName(self, title, str(start), ";;".join(filters[key] for key in order), filters[first])
         if not path:
             return
         picked = next((key for key, text in filters.items() if text == chosen), first)
-        target, work = self._export_work(path, picked)
+        target, work = self._export_work(path, picked, greyscale)
         self._start(work, self._export_finished, self._export_failed, self._export_tasks)
         self.status.emit(f"Saving {target.name}…", False)
         self._show()
 
-    def export_request(self) -> Optional[rules.ExportRequest]:
+    def export_request(self, greyscale: bool = False) -> Optional[rules.ExportRequest]:
         """What an app link is given (see `core.project.ExportRequest`)."""
         if self._layers is None or not self._upload_path:
             return None
@@ -1371,14 +1650,15 @@ class ProjectPage(QWidget):
             self._upload_path,
             self.source_format(),
             self._upload_page,
-            self._recipe(),
+            self._recipe(greyscale),
             rules.suggested_target(self._upload_path),
             tuple(self._colors),
             roles.as_dict() if roles is not None else {},
+            "Grey" if greyscale else "A",
         )
 
-    def export_with_app(self) -> None:
-        link, request = self.app_link(), self.export_request()
+    def export_with_app(self, greyscale: bool = False) -> None:
+        link, request = self.app_link(), self.export_request(greyscale)
         if link is None or request is None or self._export_tasks:
             return
         program = rules.APP_NAMES.get(request.source_format, "The program")

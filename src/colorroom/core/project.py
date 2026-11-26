@@ -126,6 +126,7 @@ def accuracy_line(source_format: str, app_found: bool) -> str:
 # --------------------------------------------------------------------------------------
 
 MINE, LIBRARY, IDEAS = "My palettes", "Library", "Ideas from this file"
+EXTENDED = "With added colors"  # a palette with extra colors added for the open file (R8)
 STARTER_LABEL = "Starter palette, made from your file"
 #: Color-wheel styles of `palettes.py` offered as ideas, with how far (in twelfths of the
 #: artist's wheel, as in `palettes.WHEEL_STYLES`) every colorful color of the file turns:
@@ -312,6 +313,35 @@ def leave_out(shape, found: Sequence, manual: Sequence, change_photos: bool, kno
     return [tuple(box) for box in manual] + automatic, whole
 
 
+PHOTO_DOING = {
+    "keep": "they keep their colors",
+    "grey": "they turn black and white",
+    "palette": "they are toned with your palette",
+}
+
+
+def photos_line(share: float, mode: str, exact: bool, manual: int, whole: bool, covered: bool = False) -> str:
+    """The line about photos under "Colors in your file" (launch plan R9).
+
+    `share` is how much of the picture is photo (0..1), `mode` what happens to it
+    (`palette_fit.PHOTO_MODES`), `exact` whether the file itself said where its pictures are,
+    `manual` how many boxes the person drew, `whole` what `leave_out` returned, `covered`
+    whether those boxes cover the whole picture.
+    """
+    if covered:
+        return "Your boxes cover the whole picture, so nothing is recolored. Choose More > Forget my boxes to start again."
+    boxes = ""
+    if manual:
+        boxes = " Your box keeps its area as it is." if int(manual) == 1 else " Your boxes keep their areas as they are."
+    if share <= 0 and whole:
+        return "Your file is one picture layer, so everything is recolored." + (boxes or " Drag a box over any photo to leave it alone.")
+    if share <= 0:
+        return ("No photos found." + boxes) if boxes else "No photos found, so everything is recolored. Drag a box over any area to leave it alone."
+    where = "the file's own picture layers" if exact else "a best guess: drag a box over anything it missed"
+    amount = f"{share * 100:.0f}%" if share >= 0.01 else "under 1%"
+    return f"Photos cover {amount} of the page ({where}): {PHOTO_DOING.get(mode, PHOTO_DOING['keep'])}." + boxes
+
+
 def photo_line(share: float, count: int, exact: bool, manual: bool, change_photos: bool, whole: bool) -> str:
     """The line about photo areas under "Colors in your file".
 
@@ -449,6 +479,7 @@ class ExportRequest:
     target: Path  # a suggested new file beside the original that does not exist yet
     palette: tuple = ()  # the palette's colors, in order
     roles: dict = field(default_factory=dict)  # role name -> HEX, as shown in the preview
+    option: str = "A"  # the word in the new file's name: "name - Colorroom A.psd" ("Grey" for a greyscale copy)
 
     @property
     def mapping(self) -> dict:

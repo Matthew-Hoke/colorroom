@@ -13,7 +13,8 @@
 //            parts: { "<layer id>": { "<part key>": "#NEWHEX" } }   (optional, tone first:
 //                   the new color of every part that changes; other parts the read found stay),
 //            tone: { layers: [ids], stops: [[0..4096, "#HEX"]], bw: {red, yellow, ...},
-//                    names: [black & white layer, gradient map layer] }   (optional) }
+//                    names: [black & white layer, gradient map layer],
+//                    per: { "<layer id>": { stops, name } } (optional: that layer's own map) }   (optional) }
 // Returns { before, changes, skipped, errors, added: [{ of, bw, map }] (tone layer ids), saved }.
 
 CR.applyLayer = function (layer, job) {
@@ -276,7 +277,7 @@ CR.coveredByOverlay = function (desc) {
 };
 
 CR.toneLayer = function (layer, job) {
-    var desc, clipped, bw, map;
+    var desc, clipped, bw, map, own;
     if (!layer.visible && !job.hidden) {
         job.skipped.push({ id: layer.id, reason: "hidden" });
         return;
@@ -301,8 +302,10 @@ CR.toneLayer = function (layer, job) {
     CR.selectLayer(layer.id);
     // The background has nothing below it, so its pair needs no clipping (and cannot have it).
     clipped = layer.ps_kind !== 12;
+    // A layer can have its own map (job.tone.per): a photo turned gray gets a black-to-white one.
+    own = job.tone.per ? job.tone.per[String(layer.id)] : null;
     bw = CR.makeAdjustment(job.tone.names[0], CR.s("blackAndWhite"), CR.blackAndWhite(job.tone.bw), clipped);
-    map = CR.makeAdjustment(job.tone.names[1], CR.c("GdMp"), CR.gradientMap(job.tone.stops), clipped);
+    map = CR.makeAdjustment(own ? own.name : job.tone.names[1], CR.c("GdMp"), CR.gradientMap(own ? own.stops : job.tone.stops), clipped);
     job.added.push({ of: layer.id, bw: bw, map: map });
 };
 

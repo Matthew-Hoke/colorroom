@@ -21,7 +21,7 @@ import ctypes
 import threading
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, Optional, Sequence
+from typing import Any, Callable, Optional, Sequence
 
 import numpy as np
 
@@ -100,8 +100,20 @@ class Document:
         """
         return []
 
+    def photo_mask(self, page: int, shape) -> Optional[np.ndarray]:
+        """Where the page's photos show, pixel by pixel, at `shape` (height, width); None when
+        the format can only say where they are as rectangles (`image_boxes`)."""
+        return None
+
+    def photo_layers(self, page: int) -> list[int]:
+        """The file's own ids of its photo layers (Photoshop layer ids), when it has them."""
+        return []
+
     #: A sentence for the status line when the page is not shown exactly as its program draws it.
     note = ""
+    #: True when `image_boxes` already judged each picture on its own pixels (Photoshop layers),
+    #: so `designer.photo_boxes` must not judge them again on the finished page.
+    photos_judged = False
 
     def close(self) -> None:
         pass
@@ -256,15 +268,80 @@ def _open_illustrator(path: str) -> Document:
 
 #: Layer kinds that hold pictures (pixels), as opposed to shapes, text and fills.
 _RASTER_KINDS = ("pixel", "smartobject")
+#: Layer kinds that hide nothing below them in `PsdDocument.photo_mask`: adjustment layers
+#: change colors without covering anything.
+_NO_COVER = (
+    "brightnesscontrast",
+    "levels",
+    "curves",
+    "exposure",
+    "vibrance",
+    "huesaturation",
+    "colorbalance",
+    "blackandwhite",
+    "photofilter",
+    "channelmixer",
+    "colorlookup",
+    "invert",
+    "posterize",
+    "threshold",
+    "selectivecolor",
+    "gradientmap",
+)
 _JUDGE_LONGEST = 800  # a layer's own pixels are judged at most this size (it is about texture, not detail)
-_PHOTO_SHARE = 0.25  # share of a layer's covered squares that must look photographic
+# Share of a layer's covered squares that must look photographic. 0.2 (0.25 until 2026-11-25):
+# photos with a wide smooth sky measured 0.24 on a real layered design, while flat artwork,
+# textures and patterns measured at most 0.1.
+_PHOTO_SHARE = 0.2
+
+
+#: A layer with at least this many distinct colors (16 levels per channel, each on 0.05% of its
+#: pixels or more) whose 8 commonest colors cover at most `_PICTURE_TOP8` of it is a picture:
+#: a photo or a painted illustration (measured 2026-11-25 on two real layered print designs: pictures
+#: 199–347 colors with the top 8 at 0.16–0.57; flat artwork, patterns and textures 1–100 colors
+#: with the top 8 at 0.46–1.0).
+_PICTURE_COLORS = 150
+_PICTURE_TOP8 = 0.6
+
+
+def _masked(layer, alpha):
+    """`alpha` (a PIL "L" picture the size of the layer's rectangle) with the layer's own mask:
+    what the mask hides (a cut-out statue's sky, say) is not drawn, so it covers nothing."""
+    from PIL import Image, ImageChops
+
+    try:
+        if not layer.has_mask() or layer.mask is None or layer.mask.disabled:
+            return alpha
+        mask = layer.mask
+        picture = mask.topil()
+        left, top = layer.bbox[0], layer.bbox[1]
+        canvas = Image.new("L", alpha.size, int(mask.background_color))
+        if picture is not None:
+            canvas.paste(picture.convert("L"), (mask.bbox[0] - left, mask.bbox[1] - top))
+        return ImageChops.multiply(alpha, canvas)
+    except Exception:  # noqa: BLE001 - psd-tools fails in many ways on odd masks; then the mask is ignored
+        return alpha
+
+
+def _many_colors(rgba: np.ndarray) -> bool:
+    opaque = rgba[..., 3] > 128
+    pixels = rgba[opaque][:, :3]
+    if len(pixels) < 400:
+        return False
+    coarse = (pixels >> 4).astype(np.int32)
+    counts = np.bincount(coarse[:, 0] * 256 + coarse[:, 1] * 16 + coarse[:, 2], minlength=4096)
+    used = int((counts >= max(2, len(pixels) * 0.0005)).sum())
+    top = float(np.sort(counts)[-8:].sum()) / len(pixels)
+    return used >= _PICTURE_COLORS and top <= _PICTURE_TOP8
 
 
 def _looks_like_photo(layer) -> bool:
-    """True when a raster layer's own pixels look like a photograph.
+    """True when a raster layer's own pixels look like a photograph or a painted picture.
 
     Judged on the layer alone, and only where it has pixels, so a flat paper or background
-    layer that spans the whole page is not mistaken for the photo lying on top of it.
+    layer that spans the whole page is not mistaken for the photo lying on top of it. A layer
+    counts when its squares look photographic (`designer.busy_grid`) or when it holds many
+    colors with no few of them dominating (`_many_colors`), as painted illustrations do.
     """
     from .designer import busy_grid
 
@@ -284,7 +361,9 @@ def _looks_like_photo(layer) -> bool:
     if rgba.shape[0] < block or rgba.shape[1] < block:
         return False
     covered = rgba[: rows * block, : columns * block, 3].reshape(rows, block, columns, block).mean(axis=(1, 3)) > 128
-    return bool(covered.any()) and float(grid[covered].mean()) >= _PHOTO_SHARE
+    if not covered.any():
+        return False
+    return float(grid[covered].mean()) >= _PHOTO_SHARE or _many_colors(rgba)
 
 
 class PsdDocument(Document):
@@ -296,6 +375,7 @@ class PsdDocument(Document):
     """
 
     kind = "Photoshop"
+    photos_judged = True
 
     def __init__(self, path: str) -> None:
         try:
@@ -317,6 +397,8 @@ class PsdDocument(Document):
         self.note = ""
         self._cache: dict[int, np.ndarray] = {}
         self._boxes: dict[int, list] = {}
+        self._photo_ids: dict[int, list] = {}
+        self._photo_layer_objects: dict[int, set] = {}  # id() of the photo layers, page by page
 
     def _area(self, page: int) -> tuple[int, int, int, int]:
         """(left, top, right, bottom) of the page in the file's own pixels."""
@@ -376,7 +458,7 @@ class PsdDocument(Document):
         left, top, right, bottom = self._area(page)
         width, height = max(1, right - left), max(1, bottom - top)
         source = self._artboards[page] if self._artboards else self._psd
-        boxes = []
+        boxes, ids, objects = [], [], set()
         try:
             for layer in source.descendants():
                 if layer.kind not in _RASTER_KINDS or not layer.is_visible() or not _looks_like_photo(layer):
@@ -386,10 +468,79 @@ class PsdDocument(Document):
                 box = tuple(min(1.0, max(0.0, value)) for value in box)
                 if box[2] - box[0] > 0.002 and box[3] - box[1] > 0.002:
                     boxes.append(box)
+                    ids.append(int(getattr(layer, "layer_id", 0) or 0))
+                    objects.add(id(layer))
         except Exception:
             return []
         self._boxes[page] = boxes
+        self._photo_ids[page] = [identity for identity in ids if identity > 0]  # files not saved by Photoshop have none
+        self._photo_layer_objects[page] = objects
         return list(boxes)
+
+    def photo_layers(self, page: int) -> list[int]:
+        if page not in self._photo_ids:
+            self.image_boxes(page)
+        return list(self._photo_ids.get(page, []))
+
+    def photo_mask(self, page: int, shape) -> Optional[np.ndarray]:
+        """Where a photo layer is the top visible layer, at `shape` (height, width).
+
+        Each visible layer covers the pixels where it is mostly opaque: its own pixels
+        (Photoshop saves them for text and shapes too) times its opacity, or its rectangle for a
+        fill layer without pixels. Adjustment layers and blended layers (multiply, overlay...)
+        cover nothing. Going from the top down, a pixel belongs to the first layer that covers
+        it. So artwork lying on top of a photo (patterns, numbers, text, frames) counts as
+        artwork, and only the parts where the photo shows are photo.
+        """
+        if not self.image_boxes(page):
+            return None
+        from PIL import Image
+
+        height, width = int(shape[0]), int(shape[1])
+        left, top, right, bottom = self._area(page)
+        scale_x, scale_y = width / max(1, right - left), height / max(1, bottom - top)
+        source: Any = self._artboards[page] if self._artboards else self._psd
+        photos = self._photo_layer_objects.get(page, set())
+        photo = np.zeros((height, width), dtype=bool)
+        covered = np.zeros((height, width), dtype=bool)
+        try:
+            layers = [layer for layer in source.descendants() if not layer.is_group() and layer.is_visible()]
+            for layer in reversed(layers):  # top of the Layers panel first
+                own_left, own_top, own_right, own_bottom = layer.bbox
+                if own_right <= own_left or own_bottom <= own_top or layer.kind in _NO_COVER:
+                    continue
+                x0, y0 = int(round((own_left - left) * scale_x)), int(round((own_top - top) * scale_y))
+                x1, y1 = int(round((own_right - left) * scale_x)), int(round((own_bottom - top) * scale_y))
+                if x1 <= max(0, x0) or y1 <= max(0, y0) or x0 >= width or y0 >= height:
+                    continue
+                opacity = float(getattr(layer, "opacity", 255)) / 255
+                if opacity < 0.5 or "NORMAL" not in str(getattr(layer, "blend_mode", "NORMAL")).upper():
+                    continue  # faint, or blended (multiply, overlay...): what is below still shows
+                here = None
+                try:
+                    image = layer.topil()
+                except Exception:  # noqa: BLE001 - a layer psd-tools cannot draw covers nothing
+                    image = None
+                if image is not None:
+                    alpha = image.getchannel("A") if "A" in image.getbands() else Image.new("L", image.size, 255)
+                    alpha = _masked(layer, alpha)
+                    alpha = alpha.resize((max(1, x1 - x0), max(1, y1 - y0)), Image.Resampling.BILINEAR)
+                    here = np.asarray(alpha, dtype=np.float32) / 255 * opacity > 0.5
+                elif "fill" in str(layer.kind):
+                    here = np.ones((max(1, y1 - y0), max(1, x1 - x0)), dtype=bool)
+                else:
+                    continue  # nothing Colorroom can see: it hides nothing
+                # Cut to the page.
+                cx0, cy0 = max(0, x0), max(0, y0)
+                cx1, cy1 = min(width, x1), min(height, y1)
+                part = here[cy0 - y0 : cy1 - y0, cx0 - x0 : cx1 - x0]
+                spot = (slice(cy0, cy1), slice(cx0, cx1))
+                if id(layer) in photos:
+                    photo[spot] |= part & ~covered[spot]
+                covered[spot] |= part
+        except Exception:  # noqa: BLE001 - an unreadable file: fall back on the photo rectangles
+            return None
+        return photo if photo.any() else None
 
     def layer_names(self, page: int = 0) -> list[tuple[str, str]]:
         """(name, kind) of every visible layer, top first: text, shape, pixel, smartobject..."""

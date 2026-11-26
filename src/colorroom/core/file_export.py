@@ -29,7 +29,7 @@ from __future__ import annotations
 
 import io
 import os
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Callable, Optional
 
@@ -110,11 +110,12 @@ def label(key: str, source: str) -> str:
     return FORMATS[key][0]
 
 
-def default_target(source_path, key: str, folder: str = "") -> Path:
-    """Where to suggest saving: beside the original, as "name - Colorroom", never over a file."""
+def default_target(source_path, key: str, folder: str = "", word: str = "") -> Path:
+    """Where to suggest saving: beside the original, as "name - Colorroom", never over a file.
+    `word` is added after "Colorroom" ("name - Colorroom Grey" for a greyscale copy)."""
     source = Path(str(source_path)) if source_path else None
     where = source.parent if source else Path(folder or Path.home())
-    base = f"{source.stem if source else 'image'} - Colorroom"
+    base = f"{source.stem if source else 'image'} - Colorroom" + (f" {word}" if word else "")
     extension = FORMATS[key][1]
     target, number = where / f"{base}{extension}", 2
     while target.exists():
@@ -143,6 +144,32 @@ class Recipe:
     boxes: list = field(default_factory=list)  # areas left alone, as fractions of the page
     blends: list = field(default_factory=list)  # designer.Blend: in-between shades (Layers.blends)
     flat: list = field(default_factory=list)  # which main colors are flat fills (Layers.flat)
+    # Photos (launch plan R9, 2026-11-25): where they are, at any size (stretched to the page),
+    # and what happens to them: "keep", "grey" or "palette" (see `palette_fit.PHOTO_MODES`).
+    # They never take the color moves; `photo_layers` are their Photoshop layer ids, when known.
+    photos: str = "keep"
+    photo_mask: Optional[np.ndarray] = None
+    photo_layers: list = field(default_factory=list)
+    # Greyscale copy (R10): every color but the photos becomes the gray of its own lightness.
+    greyscale: bool = False
+
+    def areas(self, shape) -> tuple:
+        """(left alone, photos) as (height, width) masks for a page of `shape`, or None each.
+
+        Left alone covers the boxes and the photos: neither takes the color moves."""
+        boxes = left_out_mask(shape, self.boxes)
+        photos: Optional[np.ndarray] = None
+        if self.photo_mask is not None:
+            from .palette_fit import scaled_mask
+
+            scaled = scaled_mask(self.photo_mask, shape[:2])
+            photos = scaled if scaled is not None and scaled.any() else None
+        if photos is None:
+            return boxes, None
+        alone = photos if boxes is None else (boxes | photos)
+        if boxes is not None:
+            photos = photos & ~boxes  # a box drawn by hand wins: that area stays as it is
+        return alone, photos
 
 
 def _lab(color: str) -> np.ndarray:
@@ -160,14 +187,30 @@ def left_out_mask(shape, boxes) -> Optional[np.ndarray]:
     return mask if mask.any() and not mask.all() else None
 
 
-def recolor_pixels(pixels: np.ndarray, recipe: Recipe, exclude: Optional[np.ndarray] = None, chunk: int = 1 << 19) -> np.ndarray:
+def recolor_pixels(
+    pixels: np.ndarray, recipe: Recipe, exclude: Optional[np.ndarray] = None, chunk: int = 1 << 19, photos: Optional[np.ndarray] = None
+) -> np.ndarray:
     """`pixels` (height, width, 3 or 4) with the recipe's color moves. Works at any size.
 
     The same moves as `designer.recolor` makes on the preview: every pixel belongs softly
     to each main color and moves by the steps those colors take, so shading and smooth
     edges survive. Done in slices, so a large picture does not need much memory.
-    `exclude` is a (height, width) mask of pixels that must not change.
+    `exclude` is a (height, width) mask of pixels that must not change; `photos` (inside it)
+    the photos, toned as `recipe.photos` says (`palette_fit.tone_photos`). A greyscale recipe
+    turns every pixel outside `exclude` gray instead, and leaves the photos as they are.
     """
+    from . import palette_fit, tonemap
+
+    if recipe.greyscale:
+        return palette_fit.greyscale_image(pixels, exclude, chunk)
+    out = _moved_pixels(pixels, recipe, exclude, chunk)
+    if photos is not None and recipe.photos != "keep":
+        table = tonemap.Table(recipe.colors, recipe.targets) if recipe.colors else None
+        out = palette_fit.tone_photos(out, photos, recipe.photos, table.ramp if table is not None and table.changes else None)
+    return out
+
+
+def _moved_pixels(pixels: np.ndarray, recipe: Recipe, exclude: Optional[np.ndarray], chunk: int) -> np.ndarray:
     out = np.ascontiguousarray(pixels, dtype=np.uint8).copy()
     count = min(len(recipe.colors), len(recipe.targets))
     if not count or not out.size:
@@ -354,7 +397,8 @@ def _save_one_layer_psd(rgba: np.ndarray, target: Path, name: str, dpi: Optional
 def export_picture(rgba: np.ndarray, recipe: Recipe, target, key: str, dpi: Optional[float] = None, name: str = "") -> ExportReport:
     """Recolor a full-size picture and save it as format `key`."""
     target = Path(str(target))
-    recolored = recolor_pixels(rgba, recipe, left_out_mask(rgba.shape, recipe.boxes))
+    alone, photos = recipe.areas(rgba.shape[:2])
+    recolored = recolor_pixels(rgba, recipe, alone, photos=photos)
     if key in ("psd", "psb"):
         _save_one_layer_psd(recolored, target, name, dpi)
     else:
@@ -443,9 +487,7 @@ def _document_recipe(recipe: Recipe, psd) -> tuple:
         strip.putdata([key_to_rgb(hex_to_key(color)) for color in wanted])
         moved = ImageCms.profileToProfile(strip, ImageCms.createProfile("sRGB"), profile, outputMode="RGB")
         table = {color: "#%02X%02X%02X" % tuple(value[:3]) for color, value in zip(wanted, moved.getdata())}
-        converted = Recipe(
-            [table[c] for c in recipe.colors], [table[t] if t else t for t in recipe.targets], list(recipe.boxes), list(recipe.blends), list(recipe.flat)
-        )
+        converted = replace(recipe, colors=[table[c] for c in recipe.colors], targets=[table[t] if t else t for t in recipe.targets])
         return converted, f"Colors were converted into your file's color profile ({description or 'not named'})."
     except Exception:
         return recipe, "Your file's color profile could not be read, so the colors were written as sRGB values."
@@ -459,7 +501,22 @@ def _channel_bytes(layer) -> list:
     return [bytes(data.data) for data in layer._channels]
 
 
-def _recolor_layer(layer, recipe: Recipe, mask: Optional[np.ndarray], area, version: int) -> bool:
+def _crop(mask: Optional[np.ndarray], record, area) -> Optional[np.ndarray]:
+    """A page mask cut to one layer's own rectangle (False outside the page)."""
+    if mask is None:
+        return None
+    width, height = record.right - record.left, record.bottom - record.top
+    out = np.zeros((height, width), dtype=bool)
+    left, top = max(record.left, area[0]), max(record.top, area[1])
+    right, bottom = min(record.right, area[2]), min(record.bottom, area[3])
+    if left < right and top < bottom:
+        out[top - record.top : bottom - record.top, left - record.left : right - record.left] = mask[
+            top - area[1] : bottom - area[1], left - area[0] : right - area[0]
+        ]
+    return out
+
+
+def _recolor_layer(layer, recipe: Recipe, mask: Optional[np.ndarray], area, version: int, photos: Optional[np.ndarray] = None) -> bool:
     """Recolor one pixel layer's color channels in place. Transparency and masks are not touched."""
     record = layer._record
     width, height = record.right - record.left, record.bottom - record.top
@@ -468,16 +525,7 @@ def _recolor_layer(layer, recipe: Recipe, mask: Optional[np.ndarray], area, vers
         return False
     planes = [np.frombuffer(color[n][1].get_data(width, height, 8, version), dtype=np.uint8).reshape(height, width) for n in range(3)]
     rgb = np.stack(planes, axis=2)
-    exclude = None
-    if mask is not None:
-        exclude = np.zeros((height, width), dtype=bool)
-        left, top = max(record.left, area[0]), max(record.top, area[1])
-        right, bottom = min(record.right, area[2]), min(record.bottom, area[3])
-        if left < right and top < bottom:
-            exclude[top - record.top : bottom - record.top, left - record.left : right - record.left] = mask[
-                top - area[1] : bottom - area[1], left - area[0] : right - area[0]
-            ]
-    new = recolor_pixels(rgb, recipe, exclude)
+    new = recolor_pixels(rgb, recipe, _crop(mask, record, area), photos=_crop(photos, record, area))
     if np.array_equal(new, rgb):
         return False
     for n in range(3):
@@ -571,7 +619,7 @@ def export_psd(
     area = tuple(scope.bbox) if is_board else (0, 0, psd.width, psd.height)
     width, height = area[2] - area[0], area[3] - area[1]
     recipe, profile_note = _document_recipe(recipe, psd)
-    mask = left_out_mask((height, width), recipe.boxes)
+    mask, photos = recipe.areas((height, width))
     original = _structure(psd)
     stored = None
     if psd.has_preview():
@@ -586,7 +634,7 @@ def export_psd(
         if stored is None:
             raise ExportError("This Photoshop file has no layers and no picture in it.")
         tell(0.4, "Recoloring the picture…")
-        recolored = recolor_pixels(stored, recipe, mask)
+        recolored = recolor_pixels(stored, recipe, mask, photos=photos)
         planes = numpy_io.encode_image_data(
             psd, recolored[..., :3].astype(np.float32) / 255.0, recolored[..., 3:4].astype(np.float32) / 255.0
         )
@@ -622,11 +670,11 @@ def export_psd(
         for number, layer in enumerate(layers):
             check()
             tell(0.2 + 0.4 * number / max(1, len(layers)), f"Recoloring {layer.name}…")
-            if layer.kind == "pixel" and layer.is_visible() and _recolor_layer(layer, recipe, mask, area, version):
+            if layer.kind == "pixel" and layer.is_visible() and _recolor_layer(layer, recipe, mask, area, version, photos):
                 changed.append(layer)
         psd.mark_updated()
         tell(0.65, "Checking the result…")
-        wanted = recolor_pixels(before, recipe, mask)
+        wanted = recolor_pixels(before, recipe, mask, photos=photos)
         try:
             matches = _same(_draw(scope, is_board), wanted)
         except Exception:
@@ -656,7 +704,7 @@ def export_psd(
     picture = stored if stored is not None else before
     if picture is None:
         raise ExportError("This Photoshop file could not be drawn. In Photoshop, save it again with Maximize Compatibility on.")
-    recolored = recolor_pixels(picture, recipe, mask)
+    recolored = recolor_pixels(picture, recipe, mask, photos=photos)
     scope.append(scope.create_pixel_layer(Image.fromarray(recolored, "RGBA"), name=LAYER_NAME, top=area[1], left=area[0]))
     _store_preview(psd, recolored, area, numpy_io)
     check()

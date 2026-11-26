@@ -488,6 +488,7 @@ class FakeTonePhotoshop:
         if name == "photoshop_probe.jsx":
             return {"ok": True, "version": "27.4.0", "documents": []}
         if name == "photoshop_apply.jsx":
+            self.own = ((args or {}).get("tone") or {}).get("per", {}).get("5")  # Gray ramp's own map, if sent
             changes = [{"id": 7, "key": "adj/0/solidColorLayer/color", "from": "#E63946", "to": "#E76F51"}]
             added = [{"of": 5, "bw": 101, "map": 102}]
             before = {**ANSWER, "source": fs_name(args["path"])}
@@ -497,8 +498,11 @@ class FakeTonePhotoshop:
             layers = after["layers"]
             next(layer for layer in layers if layer["id"] == 7)["parts"][0]["hex"] = "#E76F51"
             template = next(layer for layer in layers if layer["id"] == 6)
-            palette = {**copy.deepcopy(template), "id": 102, "name": photoshop_win.TONE_NAMES[1], "path": photoshop_win.TONE_NAMES[1]}
-            stops = TONE_STOPS[:-1] + [[4096, "#FFFFFF"]] if self.damage == "stops" else TONE_STOPS
+            own = getattr(self, "own", None)
+            map_name = own["name"] if own else photoshop_win.TONE_NAMES[1]
+            palette = {**copy.deepcopy(template), "id": 102, "name": map_name, "path": map_name}
+            stops = own["stops"] if own else TONE_STOPS
+            stops = stops[:-1] + [[4096, "#FFFFFF"]] if self.damage == "stops" else stops
             palette["parts"] = [
                 {
                     "key": f"adj/0/gradientMapClass/gradient/colors/{n}/color",
@@ -532,6 +536,34 @@ def test_apply_tone_first_sends_parts_and_checks_the_tone_layers(monkeypatch, tm
     assert "Gray ramp" not in {item.path for item in report.skipped}  # toned, not left alone
     assert "Photo pixels" in {item.path for item in report.skipped}  # not asked to tone: left alone as before
     assert "1 picture layer was toned to your palette" in report.summary()
+
+
+def test_apply_gives_a_photo_its_own_gray_map(monkeypatch, tmp_path):
+    """Launch plan R9: a photo turned gray gets a black-to-white map of its own name and stops."""
+    from colorroom.core import palette_fit
+
+    source = tmp_path / "Poster.psd"
+    source.write_bytes(b"8BPS original bytes")
+    fake = FakeTonePhotoshop()
+    gray = [[location, color] for location, color in palette_fit.GREY_STOPS]
+    tone = {
+        "layers": [5],
+        "stops": TONE_STOPS,
+        "bw": {"red": 48, "yellow": 94, "green": 81, "cyan": 86, "blue": 27, "magenta": 58},
+        "per": {5: {"stops": gray, "name": palette_fit.GREY_MAP_NAME}},
+    }
+    report = _fake_bridge(monkeypatch, fake).apply(source, {}, parts={7: {"adj/0/solidColorLayer/color": "#E76F51"}}, tone=tone)
+    assert report.ok, report.summary()
+    sent = [args for name, args in fake.calls if name == "photoshop_apply.jsx"][0]
+    assert sent["tone"]["per"] == {"5": {"stops": gray, "name": palette_fit.GREY_MAP_NAME}}
+    assert [(item.path, item.reason) for item in report.toned] == [("Gray ramp", "turned gray")]
+    assert "1 picture layer was turned black and white" in report.summary() and "toned to your palette" not in report.summary()
+    wrong = {**tone, "per": {5: {"stops": gray, "name": 'bad "name"\x01'}}}
+    sent_name = None
+    fake = FakeTonePhotoshop()
+    _fake_bridge(monkeypatch, fake).apply(source, {}, parts={7: {"adj/0/solidColorLayer/color": "#E76F51"}}, tone=wrong)
+    sent_name = [args for name, args in fake.calls if name == "photoshop_apply.jsx"][0]["tone"]["per"]["5"]["name"]
+    assert sent_name == "bad name"  # nothing that could break the script's text
 
 
 @pytest.mark.parametrize("damage", ["stops", "place"])

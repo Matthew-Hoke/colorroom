@@ -80,6 +80,8 @@ SKIP_REASONS = {
 }
 #: The names of the two tone layers Colorroom adds above a picture layer (launch plan R6).
 TONE_NAMES = ("Colorroom tone: black & white", "Colorroom tone: palette")
+#: Characters a layer name sent to the script may not hold.
+_TONE_NAME = re.compile(r'[\x00-\x1f"\\]')
 
 
 def _com():
@@ -497,6 +499,14 @@ class PhotoshopBridge(Bridge):
                 "bw": {name: int(value) for name, value in tone["bw"].items()},
                 "names": list(TONE_NAMES),
             }
+            per = {}
+            for identity, own in (tone.get("per") or {}).items():
+                stops = [[int(location), normalize_hex(str(color))] for location, color in own.get("stops") or []]
+                name = _TONE_NAME.sub("", str(own.get("name") or TONE_NAMES[1]))[:80] or TONE_NAMES[1]
+                if stops:
+                    per[str(int(identity))] = {"stops": stops, "name": name}
+            if per:
+                tone_job["per"] = per
         if not changes and not by_part and tone_job is None:
             raise BridgeError("No color is set to change, so there is nothing to export.", code="no-changes")
         target = Path(save_as) if save_as is not None else output_path(source_path, option)
@@ -540,10 +550,12 @@ class PhotoshopBridge(Bridge):
     @staticmethod
     def _check_tone(report: ApplyReport, before: Manifest, after: Manifest, added: list, tone: dict) -> None:
         """Every tone pair must be in the saved file, right above its layer, with the stops sent."""
-        wanted = [color for _, color in tone["stops"]]
         order = [layer.id for layer in after.layers]  # top of the Layers panel first
         good = True
         for pair in added:
+            own = (tone.get("per") or {}).get(str(int(pair.get("of", -1))))
+            wanted = [color for _, color in (own["stops"] if own else tone["stops"])]
+            map_name = own["name"] if own else TONE_NAMES[1]
             base_layer = before.layer(int(pair.get("of", -1)))
             black_white, palette = after.layer(int(pair.get("bw", -1))), after.layer(int(pair.get("map", -1)))
             if base_layer is None or black_white is None or palette is None or base_layer.id not in order:
@@ -553,11 +565,12 @@ class PhotoshopBridge(Bridge):
             stops = [part.hex for part in palette.parts if part.where == "gradient"]
             spot = order.index(base_layer.id)
             in_place = spot >= 2 and order[spot - 1] == black_white.id and order[spot - 2] == palette.id
-            if stops != wanted or not in_place or black_white.name != TONE_NAMES[0] or palette.name != TONE_NAMES[1]:
+            if stops != wanted or not in_place or black_white.name != TONE_NAMES[0] or palette.name != map_name:
                 good = False
                 report.problems.append(f"“{base_layer.path}”: the tone layers above it are not as Colorroom made them.")
                 continue
-            report.toned.append(Skipped(base_layer.id, base_layer.name, base_layer.path, base_layer.kind, "toned to the palette"))
+            how = "turned gray" if own else "toned to the palette"
+            report.toned.append(Skipped(base_layer.id, base_layer.name, base_layer.path, base_layer.kind, how))
         report.checks["the tone layers are in place, with the palette's stops"] = good
 
     @staticmethod

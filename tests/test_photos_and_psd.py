@@ -210,29 +210,48 @@ def window(app):
     settle(app)
 
 
-def test_photos_are_left_out_by_default_and_the_box_turns_them_on(app, window, tmp_path):
+def test_photos_are_found_and_the_switch_keeps_grays_or_tones_them(app, window, tmp_path):
+    """Launch plan R9 (2026-11-25): photos never take the color moves; Keep, Greyscale (the
+    default) or Palette tones decides what happens to them, in the preview as in the export."""
+    from colorroom.core import palette_fit, tonemap
+
     project = window.project
     path = tmp_path / "site.png"
     Image.fromarray(web_page(), "RGBA").save(path)
-    assert not project.change_photos.isChecked() and not project.change_photos.isVisible()
+    assert project.photo_mode() == "grey" and not project.photo_buttons["grey"].isVisible()
     assert project.load_upload(path)
     settle(app)
-    assert project.change_photos.isEnabled() and not project.change_photos.isChecked()
+    assert project.photo_buttons["grey"].isChecked() and project.photo_buttons["keep"].isEnabled()
     assert len(project.left_out()) == 1 and close_to(project.left_out()[0], PHOTO_BOX)
     note = project.photo_note.text()
-    assert note.startswith("Photos: 1 area left alone (")
+    assert note.startswith("Photos cover ") and "black and white" in note
     assert "best guess" in note and project.photo_note.isVisibleTo(window)
     source = project._source
-    mask = designer.boxes_mask(source.shape[:2], project.left_out())
+    mask = project.photo_area()
+    assert mask is not None and np.array_equal(mask, designer.boxes_mask(source.shape[:2], project.left_out()))
     out = project.recolored()
-    assert np.array_equal(out[mask], source[mask]) and not np.array_equal(out[~mask], source[~mask])
+    gray = out[mask][:, :3]
+    assert np.all(gray[:, 0] == gray[:, 1]) and np.all(gray[:, 1] == gray[:, 2])  # black and white
+    assert not np.array_equal(out[~mask], source[~mask])  # the rest is recolored
     assert not project.canvas.grab().isNull()
 
-    project.change_photos.setChecked(True)  # now the photo is recolored too
-    assert project.left_out() == [] and "Photos are recolored too" in project.photo_note.text()
-    assert not np.array_equal(project.recolored()[mask], source[mask])
-    project.change_photos.setChecked(False)
-    assert len(project.left_out()) == 1
+    project.photo_buttons["keep"].click()  # Keep: exactly as they were
+    assert project.photo_mode() == "keep" and "keep their colors" in project.photo_note.text()
+    assert np.array_equal(project.recolored()[mask], source[mask])
+    project.set_photo_mode("palette")  # Palette tones: the Black & White + Gradient Map pair
+    toned = project.recolored()
+    ramp = tonemap.Table(project._layers.colors, project.targets()).ramp
+    expected = palette_fit.tone_photos(source, mask, "palette", ramp)
+    assert np.array_equal(toned[mask], expected[mask]) and not np.array_equal(toned[mask], source[mask])
+    assert "toned with your palette" in project.photo_note.text()
+
+    project.set_greyscale(True)  # the Greyscale view: everything gray but the photos
+    view = project.recolored()
+    assert np.array_equal(view[mask], source[mask]) and project.grey_button.isChecked()
+    rest = view[~mask][:, :3]
+    assert np.all(rest[:, 0] == rest[:, 1]) and np.all(rest[:, 1] == rest[:, 2])
+    project.set_before(False)
+    assert not project.showing_greyscale() and project.after_button.isChecked()
 
 
 def test_dragging_a_box_leaves_that_area_alone(app, window, tmp_path):
@@ -253,9 +272,10 @@ def test_dragging_a_box_leaves_that_area_alone(app, window, tmp_path):
     assert np.array_equal(project.recolored()[:, 150:], flat[:, 150:])  # exactly as it was
     for color, job in zip(project._layers.colors, project.jobs()):  # earlier choices survive
         assert chosen[color] == job
-    assert "Photos: 1 area left alone (50%)" in project.photo_note.text()
-    project.change_photos.setChecked(True)  # a hand-drawn box is still respected
+    assert project.photo_note.text() == "No photos found. Your box keeps its area as it is."
+    project.set_photo_mode("palette")  # a hand-drawn box is still respected
     assert project.left_out() == [(0.5, 0.0, 1.0, 1.0)]
+    assert np.array_equal(project.recolored()[:, 150:], flat[:, 150:])
     project.forget_boxes_action.trigger()  # More > Forget my boxes
     assert project.left_out() == [] and not np.array_equal(project.recolored()[:, 200:], flat[:, 200:])
     project.set_upload(None)
@@ -264,19 +284,58 @@ def test_dragging_a_box_leaves_that_area_alone(app, window, tmp_path):
     assert project.left_out() == []
 
 
+def test_photo_mask_follows_what_shows_on_top(tmp_path):
+    """Launch plan R9: in a Photoshop file the photo is where a photo layer is the top layer that
+    shows. Artwork lying on it (an opaque block, text) is artwork; a blended layer and a masked-out
+    part hide nothing."""
+    rng = np.random.default_rng(3)
+    psd = PSDImage.new("RGB", (200, 100), color=(255, 255, 255))
+    psd.append(psd.create_pixel_layer(Image.new("RGB", (200, 100), (240, 236, 226)), name="Paper"))
+    photo = Image.fromarray(rng.integers(0, 255, (100, 120, 3), dtype=np.uint8), "RGB")
+    psd.append(psd.create_pixel_layer(photo, name="Photo", top=0, left=40))
+    psd.append(psd.create_pixel_layer(Image.new("RGB", (40, 40), (20, 30, 90)), name="Block", top=30, left=80))
+    path = tmp_path / "layered.psd"
+    psd.save(str(path))
+    document = documents.open_document(str(path))
+    try:
+        assert document.photos_judged and len(document.image_boxes(0)) == 1
+        assert document.photo_layers(0) == []  # made without Photoshop: no layer ids to send
+        mask = document.photo_mask(0, (100, 200))
+        assert mask is not None and mask.shape == (100, 200)
+        assert mask[10, 50] and mask[90, 150]  # the photo shows here
+        assert not mask[50, 100]  # the block lies on top of it: artwork
+        assert not mask[50, 10] and not mask[50, 190]  # paper only
+        half = document.photo_mask(0, (50, 100))
+        assert half.shape == (50, 100) and half[5, 25] and not half[25, 50]
+    finally:
+        document.close()
+    pdf = documents.open_document(str(write_pdf(tmp_path / "guide.pdf", BRAND_GUIDE)))
+    try:  # a PDF only knows rectangles (image_boxes): no pixel mask, no layer ids
+        assert pdf.photo_mask(0, (30, 40)) is None and pdf.photo_layers(0) == [] and not pdf.photos_judged
+    finally:
+        pdf.close()
+
+
 def test_design_files_work_on_your_project(app, window, tmp_path):
     project = window.project
     assert project.load_upload(layered_psd(tmp_path / "poster.psd"))
     settle(app)
     assert project.has_upload() and not window.status_label.property("error")
     assert len(project.left_out()) == 1 and close_to(project.left_out()[0], (0.45, 0.433, 0.95, 0.933))
-    assert "the file's own pictures" in project.photo_note.text()
+    assert "the file's own picture layers" in project.photo_note.text()
     assert not project.page_spin.isVisibleTo(window)
     assert project.facts_label.text().startswith("400 × 300") and "layers" in project.facts_label.text()
     source = project._source
     out = project.recolored()
-    assert np.array_equal(out[150:260, 200:360], source[150:260, 200:360])  # the photo layer
+    photo = out[150:260, 200:360, :3]  # the photo layer: black and white by default (R9)
+    assert np.all(photo[..., 0] == photo[..., 1]) and np.all(photo[..., 1] == photo[..., 2])
     assert not np.array_equal(out[30:100, 30:130], source[30:100, 30:130])  # the flat block changed
+    project.set_photo_mode("keep")
+    assert np.array_equal(project.recolored()[150:260, 200:360], source[150:260, 200:360])  # Keep: untouched
+    # The file said, pixel by pixel, where its photo shows. Made without Photoshop, it has no layer
+    # ids, so the export finds the photo layer from that area instead.
+    assert project.photo_area() is not None and project._recipe().photo_layers == []
+    assert project._recipe().photo_mask is not None
 
     assert project.load_upload(write_pdf(tmp_path / "guide.pdf", BRAND_GUIDE))
     settle(app)

@@ -319,7 +319,7 @@ def test_the_export_window_starts_on_the_original_format_and_saves_in_the_backgr
 
     project = window.project
     assert project.load_upload(layered_psd(tmp_path / "poster.psd"))
-    project.change_photos.setChecked(True)
+    project.set_photo_mode("palette")
     app.processEvents()
     asked, told = {}, []
 

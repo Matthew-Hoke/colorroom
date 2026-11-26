@@ -247,9 +247,9 @@ def test_the_arrow_menu_and_the_report_card(app, window, tmp_path, monkeypatch):
     project = window.project
     assert project.load_upload(poster_psd(tmp_path / "poster.psd"))
     entries = [action.text() for action in project.export_menu.actions() if action.text()]
-    assert entries[-1] == "Export palette swatches (.ase)…"
-    assert all(text.startswith("Export as ") for text in entries[:-1]) and not any("PSD…" in text for text in entries)
-    assert len(entries) - 1 == len(file_export.choices("psd")) - 1  # every other format Colorroom writes
+    assert entries[-1] == "Export palette swatches (.ase)…" and entries[-2] == "Export greyscale copy…"
+    assert all(text.startswith("Export as ") for text in entries[:-2]) and not any("PSD…" in text for text in entries)
+    assert len(entries) - 2 == len(file_export.choices("psd")) - 1  # every other format Colorroom writes
 
     assert project.export_swatches(tmp_path / "starter")
     assert (tmp_path / "starter.ase").read_bytes()[:4] == b"ASEF" and "Import Swatches" in window.status_label.text()

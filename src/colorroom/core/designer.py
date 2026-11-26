@@ -856,13 +856,14 @@ def membership(
 
 
 def job_targets(colors: Sequence[str], jobs: Sequence[str], table: dict, blends: Sequence[Blend] = ()) -> list[Optional[str]]:
-    """What each main color becomes: its role's color, None to keep it, and for an
-    in-between shade (job BLEND) the same mix of its two ends' moves.
+    """What each main color becomes: its role's color, None to keep it, a palette HEX given
+    directly ("#RRGGBB" as the job), and for an in-between shade (job BLEND) the same mix of its
+    two ends' moves.
 
     move(shade) = (1 - t) * move(low end) + t * move(high end), in Oklab, so a shade keeps
     its place on the ramp. If neither end changes, the shade is kept as well.
     """
-    targets = [table.get(job) if job and job != BLEND else None for job in jobs]
+    targets = [(normalize_hex(job) if job.startswith("#") else table.get(job)) if job and job != BLEND else None for job in jobs]
     result = list(targets)
     for blend in blends:
         if blend.index >= len(jobs) or jobs[blend.index] != BLEND or max(blend.low, blend.high) >= len(colors):
@@ -1115,18 +1116,23 @@ def boxes_mask(shape: tuple[int, int], boxes: Sequence[Box]) -> np.ndarray:
     return mask
 
 
-def photo_boxes(rgba: np.ndarray, known: Optional[Sequence[Box]] = None, block: int = 12) -> list[Box]:
+def photo_boxes(rgba: np.ndarray, known: Optional[Sequence[Box]] = None, block: int = 12, judged: bool = False) -> list[Box]:
     """The rectangles of a picture that hold photographs.
 
     With `known` boxes (the file's own images or raster layers) the answer is exact about
     *where* pictures are; each one is left out only if it actually looks like a photograph,
-    so a flat raster shape is still recolored.
+    so a flat raster shape is still recolored. `judged`: the file already judged each known
+    box on the picture's own pixels (Photoshop layers, `Document.photos_judged`), so they are
+    all photos. Judging them again on the finished page would lose a photo that artwork on top
+    of it hides (patterns, text, overlays), as in a layered print design.
 
     Without them this is a guess from the pixels: groups of busy squares are boxed, and a
     box counts as a photo when it is big enough and mostly busy. It finds typical website
     hero pictures and thumbnails, misses flat areas inside a photo such as an even sky, and
     can mistake dense texture for a photo. It is a starting point, never a promise.
     """
+    if known is not None and judged:
+        return [tuple(box) for box in known]
     grid = busy_grid(rgba, block)
     rows, columns = grid.shape
     if known is not None:

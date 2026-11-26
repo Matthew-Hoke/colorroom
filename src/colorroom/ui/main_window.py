@@ -50,6 +50,7 @@ from ..core.exporters import PALETTE_FORMATS, palette_text, save_palette, write_
 from ..core.index import MAX_PIXELS, AnalysisCancelled, ColorIndex, ImageError, Point
 from ..core.loader import IMAGE_EXTENSIONS, LoadedImage, load_image
 from ..core.sample import SAMPLE_FILE_NAME, SAMPLE_NAME, sample_image
+from .color_picker import PaletteBar
 from .document_view import DocumentDialog
 from .error_dialog import ErrorReports, open_log_folder
 from .image_view import ImageView, Marker, qimage_to_rgba
@@ -331,6 +332,8 @@ class MainWindow(QMainWindow):
         self.library_page = LibraryPage(self.studio.library)
         self.pages.addWidget(self.library_page)
         root.addWidget(self.pages, 1)
+        self.palette_bar = PaletteBar()
+        root.addWidget(self.palette_bar)
 
         # --- status bar ----------------------------------------------------------------
         self.status_label = QLabel()
@@ -382,6 +385,8 @@ class MainWindow(QMainWindow):
         self.studio.libraryRequested.connect(lambda: self.show_tab(TAB_LIBRARY))
         self.studio.projectRequested.connect(lambda: self.show_tab(TAB_PROJECT))
         self.project.notify.connect(self.notify)
+        self.project.paletteShown.connect(self._sync_palette_bar)
+        self.palette_bar.copied.connect(self.notify)
         self.project.status.connect(self.message)
         self.project.busy.connect(self._project_busy)
         self.project.progress.connect(self._project_progress)
@@ -1484,6 +1489,16 @@ class MainWindow(QMainWindow):
         if position != TAB_IMAGE:
             self.pick_button.setChecked(False)
         self._sync_header()
+        self._sync_palette_bar()
+
+    def _sync_palette_bar(self) -> None:
+        """The palette bar shows the palette tried on Your project there, My palette elsewhere."""
+        if not hasattr(self, "palette_bar"):
+            return
+        if self.pages.currentIndex() == TAB_PROJECT and self.project.palette_colors():
+            self.palette_bar.set_palette(self.project.palette_colors(), self.project.palette_label() or "Palette")
+        else:
+            self.palette_bar.set_palette(self.studio.colors(), "My palette")
 
     def _restore_library(self) -> None:
         """Load the saved library; palettes saved as "presets" by version 2.1 are brought along."""
@@ -1529,6 +1544,7 @@ class MainWindow(QMainWindow):
         count = len(self.studio.colors())
         self.tab_bar.setTabText(TAB_PALETTE, f"My palette ({count})" if count else "My palette")
         self._sync_project_sources()
+        self._sync_palette_bar()
 
     def _selection_count_changed(self, count: int) -> None:
         self.add_selected_button.setEnabled(self.index is not None and count > 0)

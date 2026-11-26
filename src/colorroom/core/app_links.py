@@ -33,7 +33,7 @@ from typing import Callable, Optional
 
 import numpy as np
 
-from . import tonemap
+from . import palette_fit, tonemap
 from .colorspace import hex_to_key, key_to_rgb, normalize_hex
 from .file_export import Recipe, recolor_pixels
 
@@ -104,7 +104,7 @@ def _overlap(first, second) -> float:
     return shared / union if union > 0 else 0.0
 
 
-def tone_plan(manifest, recipe: Recipe) -> TonePlan:
+def tone_plan(manifest, recipe: Recipe, palette=None) -> TonePlan:
     """Every exact color of a program's file, decided tone first (launch plan R6).
 
     * Flat colors (fills, strokes, text, effects) go through `tonemap.Table.solid`: a table
@@ -115,7 +115,11 @@ def tone_plan(manifest, recipe: Recipe) -> TonePlan:
     * Pixel layers and smart objects get a Black & White + Gradient Map pair of the palette's
       ramp, unless the person left that area alone in the preview. (Photoshop itself skips a
       layer a Color Overlay covers: Normal, 100%; the overlay's color is changed instead.)
+    * Photo layers (R9) follow `recipe.photos`: kept, gray (a black-to-white map) or the palette.
+    * A greyscale recipe (R10) turns every color into the gray of its lightness; photos stay.
     """
+    if getattr(recipe, "greyscale", False):
+        return _grey_plan(manifest, recipe)
     table = tonemap.Table(recipe.colors, recipe.targets)
     parts: dict = {}
     mapping: dict = {}
@@ -140,22 +144,99 @@ def tone_plan(manifest, recipe: Recipe) -> TonePlan:
                     changed[key] = new
         if changed:
             parts[layer.id] = changed
+    stops = [[location, color] for location, color in table.ramp.picture_stops()] if table.changes and table.ramp is not None else None
+    tone = _tone(manifest, recipe, stops)
+    return TonePlan(parts, mapping, tone, _notes(manifest, table.ramp if stops else None, tone, palette))
+
+
+def _left_alone(layer, recipe) -> bool:
+    """A picture layer under a box the person drew stays exactly as it is."""
+    return bool(layer.bounds) and any(_overlap(layer.bounds, box) >= LEFT_ALONE_OVERLAP for box in (recipe.boxes or []))
+
+
+def photo_ids(manifest, recipe) -> set:
+    """The picture layers that are photos: the file's own photo layers when Colorroom knows their
+    ids, else those mostly inside the photo areas of the preview."""
+    known = {int(identity) for identity in (getattr(recipe, "photo_layers", None) or [])}
+    pictures = [layer for layer in manifest.layers if layer.kind in PICTURE_KINDS]
+    if known:
+        return {layer.id for layer in pictures if layer.id in known}
+    mask = getattr(recipe, "photo_mask", None)
+    if mask is None or not np.asarray(mask).any():
+        return set()
+    mask = np.asarray(mask, dtype=bool)
+    height, width = mask.shape
+    found = set()
+    for layer in pictures:
+        if not layer.bounds:
+            continue
+        left, top, right, bottom = (min(1.0, max(0.0, float(value))) for value in layer.bounds)
+        x0, x1 = int(left * width), max(int(left * width) + 1, int(np.ceil(right * width)))
+        y0, y1 = int(top * height), max(int(top * height) + 1, int(np.ceil(bottom * height)))
+        part = mask[y0:y1, x0:x1]
+        if part.size and float(part.mean()) >= LEFT_ALONE_OVERLAP:
+            found.add(layer.id)
+    return found
+
+
+def _grey_tone() -> dict:
+    return {"stops": [[location, color] for location, color in palette_fit.GREY_STOPS], "name": palette_fit.GREY_MAP_NAME}
+
+
+def _tone(manifest, recipe, palette_stops) -> Optional[dict]:
+    """The tone pairs: photos as `recipe.photos` says, other picture layers on the palette."""
+    photos = photo_ids(manifest, recipe)
+    mode = getattr(recipe, "photos", "keep")
+    layers, per = [], {}
+    for layer in manifest.layers:
+        if layer.kind not in PICTURE_KINDS or _left_alone(layer, recipe):
+            continue
+        if layer.id in photos:
+            if mode == "keep":
+                continue
+            layers.append(layer.id)
+            if mode == "grey" or palette_stops is None:
+                per[str(layer.id)] = _grey_tone()
+        elif palette_stops is not None:
+            layers.append(layer.id)
+    if not layers:
+        return None
+    default = palette_stops if palette_stops is not None else _grey_tone()["stops"]
+    return {"layers": layers, "stops": default, "bw": dict(tonemap.BW_WEIGHTS), "per": per}
+
+
+def _grey_plan(manifest, recipe) -> TonePlan:
+    """A greyscale copy: each exact color becomes the gray of its own lightness (gradients stop by
+    stop, so they keep their order); picture layers that are not photos get Black & White."""
+    parts: dict = {}
+    mapping: dict = {}
+    for layer in manifest.layers:
+        changed = {}
+        for part in layer.parts:
+            if not part.hex:
+                continue
+            old = normalize_hex(part.hex)
+            new = palette_fit.grey_of(old)
+            if new != old:
+                changed[part.key] = new
+                mapping[old] = new
+        if changed:
+            parts[layer.id] = changed
+    photos = photo_ids(manifest, recipe)
+    layers = [layer.id for layer in manifest.layers if layer.kind in PICTURE_KINDS and layer.id not in photos and not _left_alone(layer, recipe)]
     tone = None
-    if table.changes and table.ramp is not None:
-        boxes = list(recipe.boxes or [])
-        layers = [
-            layer.id
-            for layer in manifest.layers
-            if layer.kind in PICTURE_KINDS
-            and not (layer.bounds and any(_overlap(layer.bounds, box) >= LEFT_ALONE_OVERLAP for box in boxes))
-        ]
-        if layers:
-            tone = {"layers": layers, "stops": [[location, color] for location, color in table.ramp.picture_stops()], "bw": dict(tonemap.BW_WEIGHTS)}
-    return TonePlan(parts, mapping, tone, _notes(manifest, table.ramp, tone))
+    if layers:
+        gray = _grey_tone()
+        tone = {"layers": layers, "stops": gray["stops"], "bw": dict(tonemap.BW_WEIGHTS), "per": {str(identity): gray for identity in layers}}
+    notes = ["A greyscale copy: every color became the gray of its own lightness, ready for trying palettes on."]
+    if photos:
+        notes.append(f"{len(photos)} photo {'layer was' if len(photos) == 1 else 'layers were'} left as {'it is' if len(photos) == 1 else 'they are'}.")
+    return TonePlan(parts, mapping, tone, notes)
 
 
-def _notes(manifest, ramp, tone) -> list:
-    """What the person should know about a tone-first export, in plain words."""
+def _notes(manifest, ramp, tone, palette=None) -> list:
+    """What the person should know about a tone-first export, in plain words. `palette` (the
+    palette's own colors, when known) keeps in-between shades out of the note on left-out colors."""
     notes: list[str] = []
     if ramp is None:
         return notes
@@ -164,10 +245,11 @@ def _notes(manifest, ramp, tone) -> list:
             "Your palette's colors are all about equally light, so the photos and pixel layers toned to it look flat. "
             "For more depth, add a clearly darker and a clearly lighter color, or leave the photos alone."
         )
-    if ramp.left_out:
-        names = ", ".join(ramp.left_out)
+    left_out = [color for color in ramp.left_out if not palette or color in {normalize_hex(c) for c in palette}]
+    if left_out:
+        names = ", ".join(left_out)
         notes.append(
-            f"{names} {'is' if len(ramp.left_out) == 1 else 'are'} almost as light as another palette color, so photos and "
+            f"{names} {'is' if len(left_out) == 1 else 'are'} almost as light as another palette color, so photos and "
             "gradients use only the other one. Flat colors can still become it."
         )
     profile = str(getattr(manifest, "color_profile", "") or "")
@@ -228,14 +310,19 @@ class ProgramLink:
         if not mapping:
             raise self._nothing(name)
         tell(0.35, f"{self.program} is changing {len(mapping)} {'color' if len(mapping) == 1 else 'colors'} in a copy of {name}…")
-        return self.bridge().apply(request.source_path, mapping, option="A")
+        report = self.bridge().apply(request.source_path, mapping, option=getattr(request, "option", "A") or "A")
+        if getattr(request.recipe, "photos", "keep") != "keep" and not getattr(request.recipe, "greyscale", False):
+            notes = getattr(report, "notes", None)
+            if isinstance(notes, list):
+                notes.append(f"Placed photos are left as they are: {self.program} keeps them as linked or embedded pictures, which Colorroom does not change.")
+        return report
 
 
 class _PhotoshopLink(ProgramLink):
     """Photoshop goes tone first: see `tone_plan`."""
 
     def _write(self, request, manifest, name: str, tell):
-        plan = tone_plan(manifest, request.recipe)
+        plan = tone_plan(manifest, request.recipe, getattr(request, "palette", None))
         if plan.empty:
             raise self._nothing(name)
         words = []
@@ -244,7 +331,8 @@ class _PhotoshopLink(ProgramLink):
         if plan.toned:
             words.append(f"the tones of {plan.toned} picture {'layer' if plan.toned == 1 else 'layers'}")
         tell(0.35, f"{self.program} is changing {' and '.join(words)} in a copy of {name}…")
-        report = self.bridge().apply(request.source_path, plan.mapping, option="A", parts=plan.parts, tone=plan.tone)
+        option = getattr(request, "option", "A") or "A"
+        report = self.bridge().apply(request.source_path, plan.mapping, option=option, parts=plan.parts, tone=plan.tone)
         report.notes.extend(plan.notes)
         return report
 

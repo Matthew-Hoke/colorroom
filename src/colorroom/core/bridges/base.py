@@ -283,11 +283,18 @@ class ApplyReport:
             lines.append(f"No layer in {name} uses the colors you changed.")
         elif count:
             lines.append(f"{count} {'layer' if count == 1 else 'layers'} changed in {name}.")
-        if self.saved is not None and toned:
+        gray = sum(1 for item in self.toned if item.reason == "turned gray")
+        palette = toned - gray
+        if self.saved is not None and palette:
             lines.append(
-                f"{toned} picture {'layer was' if toned == 1 else 'layers were'} toned to your palette in {name}: "
+                f"{palette} picture {'layer was' if palette == 1 else 'layers were'} toned to your palette in {name}: "
                 "a Black & White and a Gradient Map layer above each one map its light and dark onto the palette. "
                 "The pixels themselves are untouched; hide those two layers to see the original."
+            )
+        if self.saved is not None and gray:
+            lines.append(
+                f"{gray} picture {'layer was' if gray == 1 else 'layers were'} turned black and white: a Black & White layer and a "
+                "gray Gradient Map above each one. Change that Gradient Map in Photoshop to tint it; hide both to see the photo as it was."
             )
         bad = [layer for layer in self.changed if not layer.verified]
         close = [part for layer in self.changed for part in layer.parts if part.verified and not part.exact]

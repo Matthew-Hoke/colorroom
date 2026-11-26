@@ -241,6 +241,7 @@ def style_sheet() -> str:
     QPushButton[split="arrow"]:disabled {{ background: {FADED}; border: 1px solid {FADED}; color: {WHITE}; }}
     QPushButton[segment="left"] {{ border-top-right-radius: 0px; border-bottom-right-radius: 0px; padding: 5px 12px; }}
     QPushButton[segment="right"] {{ border-top-left-radius: 0px; border-bottom-left-radius: 0px; padding: 5px 12px; }}
+    QPushButton[segment="middle"] {{ border-radius: 0px; padding: 5px 12px; }}
     QLabel[step="true"] {{ background: {TINT}; color: {ACCENT}; border-radius: 11px; font-weight: 700; }}
     QFrame#card {{ background: {PANEL_TINT}; border: 1px solid {ACCENT_SOFT}; border-radius: 10px; }}
     QFrame#card[problem="true"] {{ border: 1px solid {ERROR}; }}
