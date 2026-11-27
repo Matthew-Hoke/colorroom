@@ -33,8 +33,9 @@ import tempfile
 import threading
 import time
 from pathlib import Path
-from typing import Mapping, Optional
+from typing import Callable, Mapping, Optional, Sequence
 
+from ..colorspace import normalize_hex
 from ..manifest import MANIFEST_SUFFIX, PREVIEW_SUFFIX, Manifest, parse_manifest
 from .base import (
     AppBusy,
@@ -55,6 +56,7 @@ from .base import (
 
 PROGID = "Illustrator.Application"
 EXTENSIONS = (".ai",)
+READ_TRIES, READ_PAUSE = 3, 0.5  # see `IllustratorBridge.read_raw`
 PLAIN = ("rgb", "cmyk", "gray", "lab")  # color types that are set directly on an object
 SWATCHED = ("global", "spot")  # color types that point at a swatch
 
@@ -497,14 +499,81 @@ def eligible(item: dict, *, change_locked: bool, change_hidden: bool, change_mis
     return None
 
 
-def expected_colors(before: dict, mapping: Mapping[str, str], targets: Mapping[str, dict], **rules) -> dict:
+def gradient_plan(before: dict, decide: Callable[[Sequence[str]], Sequence[str]]) -> dict[str, list]:
+    """{gradient name: [new hex, or None to keep the stop]} for every gradient `decide` can judge.
+
+    `decide(stops)` gets a gradient's stop colors in order and answers what they become (tone
+    first: `tonemap.Table.gradient`), so a gradient changes as a whole, keeps its dark-to-light
+    order, and no old color is left in it. A gradient in the plan is no longer touched by the
+    flat mapping, also when every stop stays. Stops that point at a global or spot swatch keep
+    following their swatch. Left to the mapping, as before: a gradient with a stop Colorroom
+    cannot read, and the gradients no object uses (the swatches every new document comes with).
+    """
+    spots = _spots(before)
+    used = set()
+    for item in before.get("items") or []:
+        colors = [item.get("fill"), item.get("stroke")] + [color for pair in _per_character(item) for color in pair]
+        used |= {color.get("gradient") for color in colors if color and color.get("type") == "gradient"}
+    plan: dict[str, list] = {}
+    for gradient in before.get("gradients") or []:
+        if gradient.get("name") not in used:
+            continue
+        colors = [stop.get("color") for stop in gradient.get("stops") or []]
+        old = [_part_hex(color, spots) for color in colors]
+        if not old or not all(old):
+            continue
+        new = [normalize_hex(str(color)) for color in decide([normalize_hex(str(color)) for color in old])]
+        if len(new) != len(old):
+            continue
+        plan[str(gradient.get("name"))] = [
+            after if (color or {}).get("type") in PLAIN and after != normalize_hex(str(before_hex)) else None
+            for color, before_hex, after in zip(colors, old, new, strict=True)
+        ]
+    return plan
+
+
+def rgb_gradient_targets(plan: Mapping[str, Sequence]) -> dict[str, dict]:
+    """What illustrator_apply.jsx answers as `gradientTargets` in an RGB document (for tests)."""
+    out: dict[str, dict] = {}
+    for name, stops in plan.items():
+        made = {str(index): rgb_targets({"#000000": new})["#000000"] for index, new in enumerate(stops) if new}
+        if made:
+            out[name] = made
+    return out
+
+
+def expected_colors(
+    before: dict,
+    mapping: Mapping[str, str],
+    targets: Mapping[str, dict],
+    gradients: Optional[Mapping[str, Sequence]] = None,
+    gradient_targets: Optional[Mapping[str, Mapping[str, dict]]] = None,
+    **rules,
+) -> dict:
     """What every color of the document should be after the apply.
 
     Returns {"items": {id: {slot: color}}, "spots": {name: color}, "gradients": {name: [colors]},
     "swatches": {name: color}}, where an item slot is "fill", "stroke" or ("text", i, 0|1) per
-    character.
+    character. `gradients` is the plan of `gradient_plan` and `gradient_targets` what the script
+    made of it: a gradient in the plan holds exactly the plan's colors, whatever `mapping` says.
     """
     change_swatches = rules.pop("change_swatches", True)
+    gradients, gradient_targets = gradients or {}, gradient_targets or {}
+
+    def planned(gradient):
+        name = gradient.get("name")
+        own, made = gradients[name], gradient_targets.get(name) or {}
+        out = []
+        for index, stop in enumerate(gradient.get("stops") or []):
+            color = stop.get("color")
+            wanted = own[index] if index < len(own) else None
+            if wanted and color and color.get("type") in PLAIN:
+                # Without the script's own answer the plain RGB color is expected, so a stop
+                # the script did not change shows up as a failed check.
+                out.append(dict(made.get(str(index)) or rgb_targets({"#000000": wanted})["#000000"]))
+            else:
+                out.append(color)
+        return out
 
     def new(color):
         if color and color.get("type") in PLAIN and color.get("hex") in mapping:
@@ -515,7 +584,10 @@ def expected_colors(before: dict, mapping: Mapping[str, str], targets: Mapping[s
     for spot in before.get("spots") or []:
         color = spot.get("color")
         spots[spot.get("name")] = new(color) if spot.get("kind") != "registration" else color
-    gradients = {gradient.get("name"): [new(stop.get("color")) for stop in gradient.get("stops") or []] for gradient in before.get("gradients") or []}
+    stops = {
+        gradient.get("name"): planned(gradient) if gradient.get("name") in gradients else [new(stop.get("color")) for stop in gradient.get("stops") or []]
+        for gradient in before.get("gradients") or []
+    }
     swatches = {}
     for swatch in before.get("swatches") or []:
         color = swatch.get("color")
@@ -531,7 +603,7 @@ def expected_colors(before: dict, mapping: Mapping[str, str], targets: Mapping[s
             slots[("text", index, 0)] = new(fill) if may else fill
             slots[("text", index, 1)] = new(stroke) if may else stroke
         items[item.get("id")] = slots
-    return {"items": items, "spots": spots, "gradients": gradients, "swatches": swatches}
+    return {"items": items, "spots": spots, "gradients": stops, "swatches": swatches}
 
 
 def future_snapshot(before: dict, expected: dict) -> dict:
@@ -564,14 +636,21 @@ def future_snapshot(before: dict, expected: dict) -> dict:
     return future
 
 
-def predicted_changes(before: dict, mapping: Mapping[str, str], targets: Mapping[str, dict], **rules) -> list[dict]:
+def predicted_changes(
+    before: dict,
+    mapping: Mapping[str, str],
+    targets: Mapping[str, dict],
+    gradients: Optional[Mapping[str, Sequence]] = None,
+    gradient_targets: Optional[Mapping[str, Mapping[str, dict]]] = None,
+    **rules,
+) -> list[dict]:
     """The manifest parts that should hold a new hex: [{id, key, from, to}] for `base.verify`.
 
     Worked out in Python from the "before" read, not taken from what the script says it did.
     Parts that change through a swatch or a gradient are included, because the object shows
     the new color even when the object itself was not touched.
     """
-    future = future_snapshot(before, expected_colors(before, mapping, targets, **rules))
+    future = future_snapshot(before, expected_colors(before, mapping, targets, gradients, gradient_targets, **rules))
     now = manifest_data(before)
     then = manifest_data(future, runs_from=before)
     changes = []
@@ -816,11 +895,21 @@ class IllustratorBridge(Bridge):
     # -- read
 
     def read_raw(self, path=None, *, preview_file=None) -> dict:
-        """Illustrator's own answer for `path` (opened and closed again when it is not open)."""
-        return self.run_script(
-            "illustrator_read.jsx",
-            {"path": _posix(path) if path else "", "open": path is not None, "preview": _posix(preview_file) if preview_file else ""},
-        )
+        """Illustrator's own answer for `path` (opened and closed again when it is not open).
+
+        Now and then Illustrator answers a read of a document it has just opened with its
+        "PARM" error (seen live on `spot.color`, about 1 run in 5). Reading changes nothing, so
+        it is simply asked again, up to `READ_TRIES` times.
+        """
+        arguments = {"path": _posix(path) if path else "", "open": path is not None, "preview": _posix(preview_file) if preview_file else ""}
+        for attempt in range(1, READ_TRIES + 1):
+            try:
+                return self.run_script("illustrator_read.jsx", arguments)
+            except BridgeError as error:
+                if attempt == READ_TRIES or "PARM" not in f"{error.message} {error.detail}":
+                    raise
+                time.sleep(READ_PAUSE)
+        raise AssertionError("unreachable")
 
     def read(self, path=None, *, work_dir=None, preview: bool = True, leave_open: bool = False) -> Manifest:
         """Every layer and object with its exact colors, as a Manifest. The manifest and preview
@@ -874,6 +963,7 @@ class IllustratorBridge(Bridge):
         leave_open: bool = False,
         overwrite: bool = False,
         report_path=None,
+        gradient_stops: Optional[Callable[[Sequence[str]], Sequence[str]]] = None,
     ) -> ApplyReport:
         """Change `mapping`'s colors in a copy of `source_path`, save it, read it back and check it.
 
@@ -882,9 +972,12 @@ class IllustratorBridge(Bridge):
         opened by Illustrator: Colorroom copies the file first and Illustrator works on the copy.
         Global swatches, spot colors and gradients change in their definition, so every object
         that uses them follows, locked and hidden ones too (the report lists them).
+
+        `gradient_stops(stops)` decides every gradient as a whole, tone first (see
+        `gradient_plan`); without it, gradient stops follow `mapping` one color at a time.
         """
         changes = normalize_mapping(mapping)
-        if not changes:
+        if not changes and gradient_stops is None:
             raise BridgeError("No color is set to change, so there is nothing to export.", code="no-changes")
         target = Path(save_as) if save_as is not None else output_path(source_path, option)
         source, target = check_targets(source_path, target, self.extensions, overwrite)
@@ -905,17 +998,20 @@ class IllustratorBridge(Bridge):
             self.run_script("illustrator_open.jsx", {"path": _posix(target)})
             opened = True
             before = self.read_raw(target)
-            done = self.run_script(
-                "illustrator_apply.jsx",
-                {
-                    "path": _posix(target),
-                    "mapping": changes,
-                    "includeLocked": change_locked,
-                    "includeHidden": change_hidden,
-                    "includeMissingFonts": change_missing_fonts,
-                    "swatches": change_swatches,
-                },
-            )
+            plan = gradient_plan(before, gradient_stops) if gradient_stops is not None else {}
+            if not changes and not any(new for stops in plan.values() for new in stops):
+                raise BridgeError("No color is set to change, so there is nothing to export.", code="no-changes")
+            job = {
+                "path": _posix(target),
+                "mapping": changes,
+                "includeLocked": change_locked,
+                "includeHidden": change_hidden,
+                "includeMissingFonts": change_missing_fonts,
+                "swatches": change_swatches,
+            }
+            if plan:
+                job["gradients"] = plan
+            done = self.run_script("illustrator_apply.jsx", job)
             self.run_script("illustrator_save.jsx", {"path": _posix(target), "close": True})
             opened = False
         except BaseException:
@@ -929,8 +1025,15 @@ class IllustratorBridge(Bridge):
         report.saved = str(target)
         after = self.read_raw(target)  # the saved file, opened again from disk
         targets = done.get("targets") or {}
-        expected = expected_colors(before, changes, targets, change_swatches=change_swatches, **rules)
-        wanted = predicted_changes(before, changes, targets, change_swatches=change_swatches, **rules)
+        made = done.get("gradientTargets") or {}
+        expected = expected_colors(before, changes, targets, plan, made, change_swatches=change_swatches, **rules)
+        wanted = predicted_changes(before, changes, targets, plan, made, change_swatches=change_swatches, **rules)
+        toned = sum(1 for stops in plan.values() if any(stops))
+        if toned:
+            report.notes.append(
+                f"{toned} {'gradient was' if toned == 1 else 'gradients were'} recolored as a whole: every stop took a palette "
+                "color by its lightness, so each keeps its dark-to-light order and no old color is left in it."
+            )
         verify(manifest_from(before, target), manifest_from(after, target, runs_from=before), wanted, report)
         self._check_values(before, after, expected, report)
         check_definitions(before, after, expected, report)

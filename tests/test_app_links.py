@@ -25,7 +25,7 @@ from psd_tools import PSDImage  # noqa: E402
 from colorroom.core import app_links, file_export, palette_fit  # noqa: E402
 from colorroom.core.bridges import ApplyReport, BridgeError  # noqa: E402
 from colorroom.core.file_export import Recipe  # noqa: E402
-from colorroom.core.manifest import Manifest, ManifestLayer  # noqa: E402
+from colorroom.core.manifest import ColorPart, Manifest, ManifestLayer  # noqa: E402
 from colorroom.core.project import ExportRequest  # noqa: E402
 
 NAVY, WHITE, BLACK, YELLOW = "#0B295F", "#FFFFFF", "#000000", "#E6C828"
@@ -101,6 +101,41 @@ def test_a_program_that_is_not_installed_is_not_offered(tmp_path):
     assert set(links) == {"psd", "psb", "ai", "indd", "idml"}
     assert links["psd"] is links["psb"] and links["indd"] is links["idml"]
     assert callable(getattr(links["indd"], "preview", None)) and not hasattr(links["psd"], "preview")
+
+
+def test_the_illustrator_link_lets_gradients_go_tone_first(tmp_path):
+    """Launch plan R6 for Illustrator: flat colors move as the preview moves them, and every
+    gradient is decided as a whole by the palette's ramp."""
+
+    class GradientBridge(FakeBridge):
+        def read(self, path, *, work_dir=None, preview=True, leave_open=False):
+            parts = [("fill/gradient/0", "gradient", "#0EA5E9"), ("fill/gradient/1", "gradient", "#8B5CF6"), ("stroke", "stroke", "#000000")]
+            layer = ManifestLayer(
+                1, "Sky", "Sky", "shape", True, False, None, [(where, color) for _, where, color in parts],
+                parts=[ColorPart(key, where, color, "") for key, where, color in parts],
+            )
+            return Manifest(Path(str(path)), "Illustrator", "30", os.path.basename(str(path)), "RGB", 10, 10, None, [layer], [])
+
+    bridge = GradientBridge([])
+    link = app_links.program_links(start=False)["ai"]
+    link._factory, link.work_dir = (lambda: bridge), tmp_path
+    recipe = Recipe(["#0EA5E9", "#8B5CF6", "#000000"], ["#F4A261", "#2A9D8F", "#264653"])
+    assert app_links.manifest_gradients(bridge.read(tmp_path / "art.ai")) == [["#0EA5E9", "#8B5CF6"]]
+    steps = []
+    request = ExportRequest(str(tmp_path / "art.ai"), "ai", 0, recipe, tmp_path / "art - Colorroom.ai", (), {})
+    link.export(request, lambda f, t: steps.append(t))
+    (_, mapping, _), = bridge.applied
+    assert mapping["#000000"] == "#264653"
+    decide = bridge.options["gradient_stops"]
+    assert decide(["#0EA5E9", "#8B5CF6"]) == ["#F4A261", "#2A9D8F"]
+    assert any("1 gradient" in step for step in steps)
+    # A greyscale copy turns the stops gray, each by its own lightness.
+    grey = app_links.gradient_decider(dataclasses.replace(recipe, greyscale=True))(["#0EA5E9", "#8B5CF6"])
+    assert grey == [palette_fit.grey_of("#0EA5E9"), palette_fit.grey_of("#8B5CF6")]
+    # Nothing to change at all: said so, and Illustrator is not asked to save.
+    with pytest.raises(BridgeError, match="None of the exact colors"):
+        link.export(dataclasses.replace(request, recipe=Recipe(list(recipe.colors), [None, None, None])))
+    assert len(bridge.applied) == 1
 
 
 # ---- Photoshop, tone first (launch plan R6) --------------------------------------------------

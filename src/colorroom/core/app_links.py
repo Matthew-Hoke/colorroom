@@ -267,6 +267,41 @@ class ProgramLink:
         return self.bridge().apply(request.source_path, mapping, option=getattr(request, "option", "A") or "A")
 
 
+def gradient_decider(recipe: Recipe) -> Callable:
+    """`decide(stops) -> stops` for a whole gradient, tone first (launch plan R6): the palette's
+    colors by lightness (`tonemap.Table.gradient`), or grays for a greyscale copy."""
+    if getattr(recipe, "greyscale", False):
+        return lambda stops: [palette_fit.grey_of(normalize_hex(stop)) for stop in stops]
+    return tonemap.Table(recipe.colors, recipe.targets).gradient
+
+
+def manifest_gradients(manifest) -> list:
+    """The stop colors of every gradient use in a manifest, in order: [[HEX, ...], ...]."""
+    found: dict = {}
+    for layer in manifest.layers:
+        for part in layer.parts:
+            if part.where == "gradient" and part.hex and "/gradient/" in part.key:
+                found.setdefault((layer.id, part.key.rsplit("/gradient/", 1)[0]), []).append(normalize_hex(part.hex))
+    return list(found.values())
+
+
+class _IllustratorLink(ProgramLink):
+    """Illustrator's gradients go tone first, each as a whole (launch plan R6): see
+    `bridges.illustrator_win.gradient_plan`. Flat colors move as the preview moves them."""
+
+    def _write(self, request, manifest, name: str, tell):
+        mapping = exact_mapping([color.hex for color in manifest.colors()], request.recipe)
+        decide = gradient_decider(request.recipe)
+        moving = sum(1 for stops in manifest_gradients(manifest) if list(decide(stops)) != stops)
+        if not mapping and not moving:
+            raise self._nothing(name)
+        words = [f"{len(mapping)} {'color' if len(mapping) == 1 else 'colors'}"] if mapping else []
+        if moving:
+            words.append(f"{moving} {'gradient' if moving == 1 else 'gradients'}")
+        tell(0.35, f"{self.program} is changing {' and '.join(words)} in a copy of {name}…")
+        return self.bridge().apply(request.source_path, mapping, option=getattr(request, "option", "A") or "A", gradient_stops=decide)
+
+
 class _PhotoshopLink(ProgramLink):
     """Photoshop goes tone first: see `tone_plan`."""
 
@@ -367,6 +402,6 @@ def program_links(start: bool = True) -> dict:
     from . import bridges
 
     photoshop = _PhotoshopLink("Photoshop", lambda: bridges.photoshop(start=start))
-    illustrator = ProgramLink("Illustrator", lambda: bridges.illustrator(start=start))
+    illustrator = _IllustratorLink("Illustrator", lambda: bridges.illustrator(start=start))
     indesign = _InDesignLink("InDesign", lambda: bridges.indesign(start=start))
     return {"psd": photoshop, "psb": photoshop, "ai": illustrator, "indd": indesign, "idml": indesign}

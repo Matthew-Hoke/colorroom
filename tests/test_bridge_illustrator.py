@@ -287,6 +287,91 @@ def test_the_check_catches_a_gradient_that_did_not_change(snapshot):
     assert any("Gradient “Test Sky” does not hold the expected stop colors" in problem for problem in report.problems)
 
 
+# ---- gradients, tone first (launch plan R6) ---------------------------------------------------------
+
+#: The test document's colors and a new palette: the gradient "Test Sky" runs #0EA5E9 -> #8B5CF6.
+SKY_TABLE = (["#FFFFFF", "#1D4ED8", "#0EA5E9", "#8B5CF6", "#111827"], ["#FFF8E7", "#E63946", "#F4A261", "#2A9D8F", "#264653"])
+
+
+def _decide(colors, targets):
+    from colorroom.core import tonemap
+
+    return tonemap.Table(colors, targets).gradient
+
+
+def test_a_gradient_is_decided_as_a_whole(snapshot):
+    plan = ai.gradient_plan(snapshot, _decide(*SKY_TABLE))
+    assert plan == {"Test Sky": ["#F4A261", "#2A9D8F"]}  # each stop its palette color; unused swatch gradients are not in it
+    # A dark color given a light role would flip the gradient: both stops go by lightness instead.
+    flipped = ai.gradient_plan(snapshot, _decide(["#0EA5E9", "#8B5CF6"], ["#1B2A4A", "#F4EBD0"]))["Test Sky"]
+    from colorroom.core import tonemap
+
+    old, new = tonemap.lab_of(["#0EA5E9", "#8B5CF6"])[:, 0], tonemap.lab_of(flipped)[:, 0]
+    assert (old[0] > old[1]) == (new[0] > new[1]) and flipped[0] != flipped[1]
+    # Its colors stay in the table: the gradient is in the plan with nothing to change, so the
+    # flat mapping cannot change one stop of it on its own.
+    assert ai.gradient_plan(snapshot, _decide(["#0EA5E9", "#8B5CF6", "#1D4ED8"], [None, None, "#E63946"])) == {"Test Sky": [None, None]}
+    assert ai.gradient_plan(snapshot, lambda stops: stops[:1]) == {}  # an answer of the wrong length is not used
+    assert ai.rgb_gradient_targets(plan)["Test Sky"]["1"]["hex"] == "#2A9D8F" and ai.rgb_gradient_targets({"Test Sky": [None, None]}) == {}
+
+
+def test_the_plan_wins_over_the_mapping_for_its_gradient(snapshot):
+    mapping = base.normalize_mapping(MAPPING)  # would turn stop 1 of "Test Sky" yellow on its own
+    plan = ai.gradient_plan(snapshot, _decide(*SKY_TABLE))
+    made = ai.rgb_gradient_targets(plan)
+    expected = ai.expected_colors(snapshot, mapping, ai.rgb_targets(mapping), plan, made, change_swatches=True, **RULES)
+    assert [color["hex"] for color in expected["gradients"]["Test Sky"]] == ["#F4A261", "#2A9D8F"]
+    assert [color["hex"] for color in expected["gradients"]["Sky"]] == ["#CCE0F4", "#1E9CD7", "#0075BE", "#005B97"]  # not used: untouched
+    wanted = ai.predicted_changes(snapshot, mapping, ai.rgb_targets(mapping), plan, made, change_swatches=True, **RULES)
+    manifest = ai.manifest_from(snapshot, KIT / "x.colorroom-manifest.json")
+    sky = [(change["key"], change["to"]) for change in wanted if manifest.layer(change["id"]).name == "Sky"]
+    assert sky == [("fill/gradient/0", "#F4A261"), ("fill/gradient/1", "#2A9D8F")]
+    kept = ai.expected_colors(snapshot, mapping, ai.rgb_targets(mapping), {"Test Sky": [None, None]}, {}, change_swatches=True, **RULES)
+    assert [color["hex"] for color in kept["gradients"]["Test Sky"]] == ["#0EA5E9", "#8B5CF6"]  # the mapping's yellow does not reach it
+
+
+def test_apply_sends_the_gradient_plan_and_checks_it(snapshot, work):
+    mapping = base.normalize_mapping(MAPPING)
+    decide = _decide(*SKY_TABLE)
+    plan = ai.gradient_plan(snapshot, decide)
+    expected = ai.expected_colors(snapshot, mapping, ai.rgb_targets(mapping), plan, ai.rgb_gradient_targets(plan), change_swatches=True, **RULES)
+    after = ai.future_snapshot(snapshot, expected)
+    bridge = FakeIllustrator(snapshot, after)
+    report = bridge.apply(_source(work), MAPPING, gradient_stops=decide)
+    assert report.ok, report.summary()
+    sent = [args for name, args in bridge.sent if name == "illustrator_apply.jsx"][0]
+    assert sent["gradients"] == {"Test Sky": ["#F4A261", "#2A9D8F"]}
+    changed = {(layer.name, part.key): part.now for layer in report.changed for part in layer.parts}
+    assert changed[("Sky", "fill/gradient/0")] == "#F4A261" and changed[("Sky", "fill/gradient/1")] == "#2A9D8F"
+    assert any("1 gradient was recolored as a whole" in note for note in report.notes)
+    # A gradient alone is enough to export; with nothing at all to change, the copy is removed.
+    alone = ai.expected_colors(snapshot, {}, {}, plan, ai.rgb_gradient_targets(plan), change_swatches=True, **RULES)
+    only = FakeIllustrator(snapshot, ai.future_snapshot(snapshot, alone))
+    assert only.apply(_source(work), {}, save_as=work / "only gradients.ai", gradient_stops=decide).ok
+    nothing = FakeIllustrator(snapshot, snapshot)
+    with pytest.raises(BridgeError, match="nothing to export"):
+        nothing.apply(_source(work), {}, save_as=work / "nothing.ai", gradient_stops=lambda stops: stops)
+    assert not (work / "nothing.ai").exists()
+    with pytest.raises(BridgeError, match="nothing to export"):
+        FakeIllustrator(snapshot, snapshot).apply(_source(work), {})
+    # Without the plan the old rule holds: stops follow the mapping one color at a time.
+    plain = ai.future_snapshot(snapshot, ai.expected_colors(snapshot, mapping, ai.rgb_targets(mapping), change_swatches=True, **RULES))
+    old_way = FakeIllustrator(snapshot, plain)
+    assert old_way.apply(_source(work), MAPPING, save_as=work / "old way.ai").ok
+    assert "gradients" not in [args for name, args in old_way.sent if name == "illustrator_apply.jsx"][0]
+
+
+def test_the_check_catches_a_planned_gradient_the_script_left_alone(snapshot, work):
+    mapping = base.normalize_mapping(MAPPING)
+    untouched = ai.expected_colors(snapshot, mapping, ai.rgb_targets(mapping), {"Test Sky": [None, None]}, {}, change_swatches=True, **RULES)
+    after = ai.future_snapshot(snapshot, untouched)
+    bridge = FakeIllustrator(snapshot, after)  # the saved file still has the old gradient
+    bridge.forget_gradients = True
+    report = bridge.apply(_source(work), MAPPING, gradient_stops=_decide(*SKY_TABLE))
+    assert not report.ok
+    assert any("Gradient “Test Sky” does not hold the expected stop colors" in problem for problem in report.problems)
+
+
 # ---- applying: the steps, with Illustrator replaced by recorded answers -----------------------------
 
 
@@ -298,6 +383,7 @@ class FakeIllustrator(ai.IllustratorBridge):
         self.before, self.after, self.sent = before, after, []
         self.open_documents, self.fail_on = list(open_documents), fail_on
         self.reads = 0
+        self.forget_gradients = False  # True: the script answers as if it had not touched a gradient
 
     def _open_documents(self):
         return self.open_documents
@@ -314,7 +400,8 @@ class FakeIllustrator(ai.IllustratorBridge):
                 answer["document"]["path"] = str(Path(unquote(args["path"])))  # like File(path).fsName
             return answer
         if name == "illustrator_apply.jsx":
-            return {"ok": True, "targets": ai.rgb_targets(args["mapping"]), "changes": [], "skipped": [], "colorMode": "RGB"}
+            made = {} if self.forget_gradients else ai.rgb_gradient_targets(args.get("gradients") or {})
+            return {"ok": True, "targets": ai.rgb_targets(args["mapping"]), "gradientTargets": made, "changes": [], "skipped": [], "colorMode": "RGB"}
         return {"ok": True}
 
 
@@ -378,6 +465,36 @@ def test_a_failed_apply_closes_and_deletes_only_the_copy(snapshot, work):
     assert source.exists()
     assert not (work / "poster - Colorroom A.ai").exists()
     assert bridge.sent[-1][0] == "illustrator_close.jsx"
+
+
+def test_a_read_illustrator_refuses_for_a_moment_is_asked_again(snapshot, monkeypatch):
+    """Seen live: a just-opened document now and then answers a read with Illustrator's "PARM"
+    error. A read changes nothing, so it is asked again; other errors are passed on at once."""
+    monkeypatch.setattr(ai, "READ_PAUSE", 0)
+    calls = []
+
+    class Moody(ai.IllustratorBridge):
+        refusals, problem = 2, "an Illustrator error occurred: 1346458189 ('PARM')"
+
+        def run_script(self, script, args=None, *, start=None):
+            calls.append(Path(script).name)
+            if len(calls) <= self.refusals:
+                raise BridgeError(f"Illustrator reported a problem: {self.problem}", detail=f"{self.problem} (line 509)", code="script")
+            return copy.deepcopy(snapshot)
+
+    assert Moody().read_raw(KIT / "x.ai")["gradients"] and calls == ["illustrator_read.jsx"] * 3
+    calls.clear()
+    stubborn = Moody()
+    stubborn.refusals = 99
+    with pytest.raises(BridgeError, match="PARM"):
+        stubborn.read_raw(KIT / "x.ai")
+    assert len(calls) == ai.READ_TRIES
+    calls.clear()
+    other = Moody()
+    other.problem = "the file is damaged"
+    with pytest.raises(BridgeError, match="damaged"):
+        other.read_raw(KIT / "x.ai")
+    assert len(calls) == 1
 
 
 def test_script_errors_become_plain_messages():
@@ -479,6 +596,15 @@ def test_live_cmyk_document_stays_cmyk(work):
     after = bridge.read_raw(Path(report.saved))
     assert after["document"]["colorMode"] == "CMYK"
     assert _item(after, "Card")["fill"]["type"] == "cmyk"
+    # A gradient decided as a whole in a CMYK document: its stops become CMYK colors, and the
+    # check compares them with what Illustrator itself converted the palette colors to.
+    sky = [part.hex for part in _entry(manifest, "Sky").parts]
+    toned = _call(bridge.apply, source, {}, save_as=work / "cmyk gradient.ai", gradient_stops=_decide(sky, ["#F4A261", "#2A9D8F"]))
+    assert toned.ok, toned.summary()
+    saved = bridge.read_raw(work / "cmyk gradient.ai")
+    stops = next(gradient for gradient in saved["gradients"] if gradient["name"] == "Test Sky")["stops"]
+    assert [stop["color"]["type"] for stop in stops] == ["cmyk", "cmyk"]
+    assert [part.hex for part in _entry(ai.manifest_from(saved, work / "x.json"), "Sky").parts] != sky
 
 
 @pytest.mark.illustrator
@@ -510,3 +636,22 @@ def test_live_real_file_copy(work):
     report = _call(bridge.apply, copy_path, mapping)
     assert report.ok, report.summary()
     assert hashlib.sha256(real.read_bytes()).hexdigest() == original
+
+
+@pytest.mark.illustrator
+def test_live_gradients_go_tone_first(work):
+    """Illustrator itself: the gradient takes the palette's colors as a whole, and the mapping's
+    own color for one of its stops does not reach it."""
+    bridge = _live_bridge()
+    source = _make_document(bridge, work, "RGB")
+    original = hashlib.sha256(source.read_bytes()).hexdigest()
+    report = _call(bridge.apply, source, MAPPING, gradient_stops=_decide(*SKY_TABLE))
+    assert report.ok, report.summary()
+    assert all(report.checks.values()), report.checks
+    assert hashlib.sha256(source.read_bytes()).hexdigest() == original
+    changed = {(layer.name, part.key): part.now for layer in report.changed for part in layer.parts}
+    assert changed[("Sky", "fill/gradient/0")] == "#F4A261" and changed[("Sky", "fill/gradient/1")] == "#2A9D8F"
+    assert changed[("Global A", "fill")] == "#7C3AED" and changed[("Headline", "text/6-11/fill")] == "#0D9488"  # flat colors as before
+    assert any("1 gradient was recolored as a whole" in note for note in report.notes)
+    saved = _call(bridge.read, Path(report.saved), work_dir=work / "read")
+    assert [part.hex for part in _entry(saved, "Sky").parts] == ["#F4A261", "#2A9D8F"]

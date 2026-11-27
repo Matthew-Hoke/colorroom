@@ -15,7 +15,8 @@
 
 CR.run(function (args) {
     var doc = CR.findDocument(args.path), mapping = args.mapping || {}, targets = {}, made = {}, changes = [], skipped = [],
-        notes = [], key, i, j, spot, base, gradient, stop, swatch, described;
+        notes = [], key, i, j, spot, base, gradient, stop, swatch, described,
+        plan = args.gradients || {}, own, stopTarget, gradientTargets = {};
     if (!args.path || !doc) {
         throw new Error("The copy to change is not open in Illustrator.");
     }
@@ -84,12 +85,25 @@ CR.run(function (args) {
     }
 
     // 2. Gradients: change the stops of the gradient itself (objects that use it follow).
+    // A gradient named in args.gradients was decided as a whole (tone first): each stop takes the
+    // color given for it, or stays when that is null; the mapping does not touch its stops.
     for (i = 0; i < doc.gradients.length; i++) {
         gradient = doc.gradients[i];
+        own = plan.hasOwnProperty(gradient.name) ? plan[gradient.name] : null;
         for (j = 0; j < gradient.gradientStops.length; j++) {
             stop = gradient.gradientStops[j];
             described = CR.color(stop.color);
-            if (mapped(described)) {
+            if (own) {
+                if (own[j] && CR.isPlain(described)) {
+                    stopTarget = CR.target(doc, own[j]);
+                    stop.color = CR.make(stopTarget);
+                    if (!gradientTargets.hasOwnProperty(gradient.name)) {
+                        gradientTargets[gradient.name] = {};
+                    }
+                    gradientTargets[gradient.name][String(j)] = stopTarget;
+                    changes.push({ slot: "gradient stop", name: gradient.name, stop: j, from: described.hex, to: stopTarget.hex });
+                }
+            } else if (mapped(described)) {
                 stop.color = newColor(described.hex);
                 changes.push({ slot: "gradient stop", name: gradient.name, stop: j, from: described.hex, to: target(described.hex).hex });
             }
@@ -227,5 +241,6 @@ CR.run(function (args) {
             target(key);
         }
     }
-    return { changes: changes, skipped: skipped, targets: targets, colorMode: CR.documentInfo(doc).colorMode, notes: notes };
+    return { changes: changes, skipped: skipped, targets: targets, gradientTargets: gradientTargets,
+             colorMode: CR.documentInfo(doc).colorMode, notes: notes };
 });

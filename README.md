@@ -17,7 +17,7 @@ internet.
 
 ![Colorroom FABLE showing an image, its palette and the shade inspector](docs/screenshots/03-inspect-swatch.png)
 
-**Status:** version 3.4, for Windows. macOS support is planned. What works, the known limits
+**Status:** version 3.5, for Windows. macOS support is planned. What works, the known limits
 and what comes next are in [ROADMAP.md](ROADMAP.md). The original browser version,
 Colorroom 1.7, is still here: download [`legacy/index.html`](legacy/index.html) and open it in
 a browser.
@@ -302,6 +302,15 @@ To report a security problem, see [SECURITY.md](SECURITY.md).
 ## License
 
 MIT. See [LICENSE](LICENSE).
+
+## What is new in 3.5
+
+- **Illustrator gradients keep their shape.** Each gradient in your `.ai` file is now recolored
+  as a whole: every stop takes a palette color by its lightness, so a gradient keeps its
+  dark-to-light order, never goes flat, and no old color is left in it. Flat colors, text and
+  swatches change as before. The gradients no object uses are left alone.
+- Reading an Illustrator file is steadier: when Illustrator refuses a just-opened document
+  for a moment, Colorroom asks again instead of stopping.
 
 ## What is new in 3.4.1
 
