@@ -54,7 +54,7 @@ from PySide6.QtWidgets import (
 from ..core import designer, documents, project_file, tonemap
 from ..core import palette_fit as fit
 from ..core import project as rules
-from ..core.designer import Library, Project
+from ..core.designer import Library, PaletteColor, Project
 from . import theme
 from .project_canvas import DropZone, ProjectCanvas, _qimage, _steps_row
 from .project_export import ProjectExports
@@ -138,6 +138,9 @@ class ProjectPage(ProjectFiles, ProjectExports, ExactPreview, QWidget):
         # Asked before a design program is started and controlled: confirm_app(program, file name)
         # returns True to go ahead. None (tests) asks nothing.
         self.confirm_app = None
+        # Saves a palette to the My palette tab: save_palette(name, colors) returns the new
+        # NamedPalette. The window sets it; None (tests without a window) adds it to the project.
+        self.save_palette: Optional[Callable[[str, list], Any]] = None
         # Preview = export (launch plan P1): the design program draws the picture of the result.
         # Asked before the first one: confirm_preview(program, file name); None (tests) asks nothing.
         self.confirm_preview: Optional[Callable[[str, str], bool]] = None
@@ -341,6 +344,13 @@ class ProjectPage(ProjectFiles, ProjectExports, ExactPreview, QWidget):
         self.roles_toggle.setProperty("link", True)
         self.roles_toggle.setCheckable(True)
         links.add(self.roles_toggle)
+        self.save_palette_button = QPushButton("Save to My palette")
+        self.save_palette_button.setProperty("link", True)
+        self.save_palette_button.setToolTip(
+            "This palette exists only for this file. Save it to My palette to keep it, edit it and use it on other files."
+        )
+        self.save_palette_button.hide()
+        links.add(self.save_palette_button)
         column.addWidget(links)
         self.role_chooser.setVisible(False)
         column.addWidget(self.role_chooser)
@@ -456,6 +466,7 @@ class ProjectPage(ProjectFiles, ProjectExports, ExactPreview, QWidget):
         self.small_toggle.clicked.connect(self._toggle_small)
         self.export_button.clicked.connect(self.export_primary)
         self.exact_button.clicked.connect(self.show_exact)
+        self.save_palette_button.clicked.connect(self.save_to_my_palette)
 
     def _build_report_card(self) -> None:
         self.report_card = QFrame()
@@ -933,6 +944,7 @@ class ProjectPage(ProjectFiles, ProjectExports, ExactPreview, QWidget):
         self.canvas.set_picture(self._before_image if self._before and not self._grey else _qimage(self.shown_pixels()))
         self._show_swatches()
         self._show_needs()
+        self.save_palette_button.setVisible(self.can_save_palette())
         self._show_results(roles)
         share = float(self._photo_area.mean()) if self._photo_area is not None else 0.0
         exact = self._doc_photos is not None or self._known is not None
@@ -1062,6 +1074,45 @@ class ProjectPage(ProjectFiles, ProjectExports, ExactPreview, QWidget):
         self.role_chooser.set_overrides(overrides)
         self._show()
         self.notify.emit(f"Added {len(colors) - len(base.colors)} colors. Each part of the file can now get its own.")
+        return key
+
+    def can_save_palette(self) -> bool:
+        """True when the palette being tried exists only for this file: the starter palette, an
+        idea made from the file, or a palette with colors added for it (launch plan R8)."""
+        choice = self._choice()
+        return choice is not None and bool(choice.colors) and self._project is not None and (choice.from_file or choice.group == rules.EXTENDED)
+
+    def save_to_my_palette(self) -> Optional[str]:
+        """Keep the palette being tried as a new palette on the My palette tab, and go on with
+        that one: every choice made for the file stays. Returns the saved palette's key."""
+        choice = self._choice()
+        if choice is None or not self.can_save_palette():
+            return None
+        if choice.from_file:
+            stem = Path(self._upload_path).stem if self._upload_path else self._upload_name
+            name = f"{stem} palette".strip() if stem else "Palette from a file"
+        else:
+            name = choice.label
+        names = list(choice.names) + [""] * len(choice.colors)
+        colors = [PaletteColor(color, names[position]) for position, color in enumerate(choice.colors)][: designer.MAX_COLORS]
+        overrides, was_extended = self.overrides(), choice.group == rules.EXTENDED
+        if self.save_palette is not None:
+            saved = self.save_palette(name, colors)
+        else:
+            saved = self._project.new_palette(name, colors) if self._project is not None else None
+        if saved is None:
+            return None
+        if was_extended:
+            self._extended = [entry for entry in self._extended if entry.key != choice.key]  # it lives in My palette now
+        key = rules.mine_key(saved)
+        self._refresh_choices()
+        if not self.choose_palette(key):
+            return None
+        self.role_chooser.set_overrides(overrides)
+        self._show()
+        left = len(choice.colors) - len(colors)
+        extra = f" The last {left} did not fit: a palette holds {designer.MAX_COLORS} colors." if left > 0 else ""
+        self.notify.emit(f"Saved to My palette as “{saved.name}”.{extra}")
         return key
 
     # ----------------------------------------------------------------------------------

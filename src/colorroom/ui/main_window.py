@@ -386,6 +386,7 @@ class MainWindow(QMainWindow):
         self.studio.projectRequested.connect(lambda: self.show_tab(TAB_PROJECT))
         self.project.notify.connect(self.notify)
         self.project.paletteShown.connect(self._sync_palette_bar)
+        self.project.save_palette = self._save_project_palette
         self.palette_bar.copied.connect(self.notify)
         self.project.status.connect(self.message)
         self.project.busy.connect(self._project_busy)
@@ -716,6 +717,11 @@ class MainWindow(QMainWindow):
         if bool(self.open_button.property("primary")) == project:
             self.open_button.setProperty("primary", not project)
             refresh_style(self.open_button)
+
+    def _save_project_palette(self, name: str, colors: list):
+        """A palette made on Your project becomes a palette of the My palette tab."""
+        self.studio.new_palette(name, colors)
+        return self.studio.palette
 
     def _sync_project_sources(self) -> None:
         self.project.set_sources(self.studio.project, self.studio.library)

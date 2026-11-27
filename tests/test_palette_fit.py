@@ -343,6 +343,46 @@ def test_needs_card_adds_extra_colors_and_they_get_used(app, window):
     assert "enough" in project.needs_label.text()
 
 
+def test_a_palette_made_for_the_file_is_saved_to_my_palette(app, window):
+    """Launch plan R8: a palette with added colors (or the starter palette) exists only for the
+    open file until "Save to My palette" keeps it. Every choice made for the file stays."""
+    from colorroom.core import project as rules
+    from colorroom.ui.main_window import TAB_PALETTE
+
+    project, studio = window.project, window.studio
+    project.set_upload(flat_image(TEN, [0.3, 0.1, 0.1, 0.1, 0.08, 0.08, 0.07, 0.07, 0.05, 0.05], size=400), "ten")
+    settle(app)
+    assert not project.can_save_palette() and not project.save_palette_button.isVisibleTo(window)  # My palette's own
+    project.extra_buttons[0].click()
+    settle(app)
+    assert project.can_save_palette() and project.save_palette_button.isVisibleTo(window)
+    colors, label, targets, palettes = project.palette_colors(), project.palette_label(), project.targets(), len(studio.project.palettes)
+    project.save_palette_button.click()
+    settle(app)
+    saved = studio.palette
+    assert len(studio.project.palettes) == palettes + 1 and saved.name == label and saved.hexes() == colors
+    assert project.palette_key() == rules.mine_key(saved) and project.palette_colors() == colors
+    assert project.targets() == targets  # what each file color becomes did not move
+    assert not project.can_save_palette() and not project.save_palette_button.isVisibleTo(window)
+    assert not any(choice.key.startswith("extended:") for choice in project.palette_choices())  # it lives in My palette now
+    assert "Saved to My palette" in window.toast.text() and window.tab_bar.tabText(TAB_PALETTE) == f"My palette ({len(colors)})"
+
+    # The starter palette, made from a file, is saved under the file's name.
+    starter = next(choice for choice in project.palette_choices() if choice.from_file)
+    assert project.choose_palette(starter.key) and project.can_save_palette()
+    targets = project.targets()
+    key = project.save_to_my_palette()
+    assert key == rules.mine_key(studio.palette) and studio.palette.name == "ten palette" and studio.palette.hexes() == list(starter.colors)
+    assert project.targets() == targets and len(studio.project.palettes) == palettes + 2
+    assert project.save_to_my_palette() is None  # nothing left to save
+
+    # Without a window around it, the page adds the palette to the project itself.
+    project.save_palette = None
+    assert project.choose_palette(starter.key)
+    assert project.save_to_my_palette() == rules.mine_key(studio.project.palettes[-1])
+    assert studio.project.palettes[-1].name.startswith("ten palette")
+
+
 def test_the_palette_bar_is_on_every_tab_and_copies(app, window):
     from PySide6.QtGui import QGuiApplication
 

@@ -68,7 +68,8 @@ ready for real work. **Library** keeps the palettes you want to come back to, in
 - **Enough colors**: Colorroom counts the color groups of your file. When your palette has fewer,
   it says how many more you need and offers three sets of extra colors made from your palette
   (in-between tones, lighter and darker, matched to your file). **Add** tries the palette with
-  them; nothing is added without you.
+  them; nothing is added without you. **Save to My palette** keeps a palette made for the file
+  (one with added colors, or the starter palette) as a palette of your own.
 - **Show exact preview** (Photoshop files, with Photoshop installed): Photoshop tries your colors
   on a temporary copy and sends back the picture, so the preview is what the export will be.
   Nothing is saved. Once you have asked, it follows every change you make; Colorroom's own quick
@@ -302,6 +303,12 @@ To report a security problem, see [SECURITY.md](SECURITY.md).
 ## License
 
 MIT. See [LICENSE](LICENSE).
+
+## What is new in 3.5.1
+
+- **Save to My palette**: a palette that exists only for the open file (the starter palette, an
+  idea made from the file, or your palette with added colors) can be kept with one click. It
+  becomes a palette on the My palette tab, and every choice you made for the file stays.
 
 ## What is new in 3.5
 
