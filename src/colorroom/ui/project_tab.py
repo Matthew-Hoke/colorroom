@@ -25,13 +25,13 @@ Plain methods for tests sit beside every dialog: `load_upload` (open a file now)
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+import threading
 from pathlib import Path
 from typing import Any, Callable, Mapping, Optional
 
 import numpy as np
-from PySide6.QtCore import QPointF, QRectF, QSize, Qt, QThreadPool, QTimer, QUrl, Signal
-from PySide6.QtGui import QColor, QDesktopServices, QFontMetrics, QGuiApplication, QImage, QKeySequence, QPainter, QPainterPath, QPen, QShortcut
+from PySide6.QtCore import QSize, Qt, QThreadPool, QTimer, Signal
+from PySide6.QtGui import QFontMetrics, QGuiApplication, QImage, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QButtonGroup,
     QComboBox,
@@ -51,17 +51,15 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ..core import designer, documents, file_export, tonemap
+from ..core import designer, documents, project_file, tonemap
 from ..core import palette_fit as fit
 from ..core import project as rules
 from ..core.designer import Library, Project
-from ..core.exporters import save_palette
-from ..core.index import ImageError
-from ..core.loader import load_image
-from ..core.sample import SAMPLE_NAME, sample_image
-from ..logs import LOG
 from . import theme
-from .image_view import qimage_to_rgba
+from .project_canvas import DropZone, ProjectCanvas, _qimage, _steps_row
+from .project_export import ProjectExports
+from .project_open import ProjectFiles
+from .project_preview import ExactPreview
 from .studio import RoleChooser, strip_icon
 from .color_picker import ClickBlock, CopyHex, SwatchCombo
 from .tasks import Task
@@ -71,215 +69,7 @@ EXACT_PAUSE = 500  # milliseconds without a change before the design program is 
 KEEP = "Keep"
 SHADING = "Shading"  # the role menu's word for designer.BLEND
 BY_TONE = "By tone"  # the role menu's word for palette_fit.TONE
-UPLOAD_LIMIT = 1100  # longest side of the picture worked on, in pixels (exports use the full size)
-
-
-def _qimage(rgba: np.ndarray) -> QImage:
-    pixels = np.ascontiguousarray(rgba)
-    height, width = pixels.shape[:2]
-    return QImage(pixels.data, width, height, 4 * width, QImage.Format.Format_RGBA8888).copy()
-
-
-def _shrink(rgba: np.ndarray, limit: int = UPLOAD_LIMIT) -> np.ndarray:
-    """The picture with its longest side at most `limit` pixels (smooth scaling)."""
-    height, width = rgba.shape[:2]
-    longest = max(width, height)
-    if longest <= limit:
-        return np.ascontiguousarray(rgba)
-    image = QImage(np.ascontiguousarray(rgba).data, width, height, 4 * width, QImage.Format.Format_RGBA8888)
-    image = image.scaled(
-        max(1, round(width * limit / longest)),
-        max(1, round(height * limit / longest)),
-        Qt.AspectRatioMode.IgnoreAspectRatio,
-        Qt.TransformationMode.SmoothTransformation,
-    ).convertToFormat(QImage.Format.Format_RGBA8888)
-    buffer = np.frombuffer(image.constBits(), dtype=np.uint8, count=image.sizeInBytes())
-    return buffer.reshape(image.height(), image.bytesPerLine())[:, : image.width() * 4].reshape(image.height(), image.width(), 4).copy()
-
-
-@dataclass
-class _Opened:
-    """A file read in the background, ready to be shown."""
-
-    path: str
-    document: Optional[documents.Document]
-    rgba: np.ndarray
-    name: str
-    known: Optional[list]
-    facts: rules.FileFacts
-    note: str = ""
-    photos: Optional[np.ndarray] = None  # where the file's photos show, pixel by pixel (Photoshop)
-    pictures: Optional[np.ndarray] = None  # where any pixel layer or smart object shows (Photoshop)
-
-
-# ======================================================================================
-# The artwork
-# ======================================================================================
-
-
-class ProjectCanvas(QWidget):
-    """The open file, as large as fits. Dragging a box over it leaves that area alone."""
-
-    boxDrawn = Signal(float, float, float, float)  # left, top, right, bottom as fractions
-
-    def __init__(self, parent: Optional[QWidget] = None) -> None:
-        super().__init__(parent)
-        self._image: Optional[QImage] = None
-        self._left_out: list = []
-        self._drag_from: Optional[QPointF] = None
-        self._drag_to: Optional[QPointF] = None
-        self.show_left_out = True
-        self.setMinimumSize(240, 160)  # small enough for a 1280 × 720 screen
-        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
-
-    def set_picture(self, image: Optional[QImage]) -> None:
-        self._image = image
-        self.setCursor(Qt.CursorShape.CrossCursor if image is not None else Qt.CursorShape.ArrowCursor)
-        self.update()
-
-    def set_left_out(self, boxes) -> None:
-        self._left_out = list(boxes)
-        self.update()
-
-    def picture_rect(self) -> QRectF:
-        """Where the picture is drawn: as large as fits, centered, keeping its proportions."""
-        if self._image is None or self._image.isNull():
-            return QRectF()
-        ratio = self._image.width() / max(1, self._image.height())
-        room = QRectF(self.rect()).adjusted(10, 10, -10, -10)
-        height = min(room.height(), room.width() / ratio)
-        width = height * ratio
-        return QRectF(room.x() + (room.width() - width) / 2, room.y() + (room.height() - height) / 2, width, height)
-
-    def artwork_image(self) -> QImage:
-        return self.grab(self.picture_rect().toAlignedRect()).toImage()
-
-    def _inside(self, position: QPointF) -> QPointF:
-        rect = self.picture_rect()
-        return QPointF(min(rect.right(), max(rect.left(), position.x())), min(rect.bottom(), max(rect.top(), position.y())))
-
-    def mousePressEvent(self, event) -> None:
-        if event.button() == Qt.MouseButton.LeftButton and self.picture_rect().contains(event.position()):
-            self._drag_from = self._drag_to = self._inside(event.position())
-
-    def mouseMoveEvent(self, event) -> None:
-        if self._drag_from is not None:
-            self._drag_to = self._inside(event.position())
-            self.update()
-
-    def mouseReleaseEvent(self, event) -> None:
-        if self._drag_from is None:
-            return
-        start, end = self._drag_from, self._inside(event.position())
-        self._drag_from = self._drag_to = None
-        rect = self.picture_rect()
-        if rect.width() > 0 and abs(end.x() - start.x()) >= 8 and abs(end.y() - start.y()) >= 8:  # a drag, not a click
-            left, right = sorted(((start.x() - rect.x()) / rect.width(), (end.x() - rect.x()) / rect.width()))
-            top, bottom = sorted(((start.y() - rect.y()) / rect.height(), (end.y() - rect.y()) / rect.height()))
-            self.boxDrawn.emit(left, top, right, bottom)
-        self.update()
-
-    def paintEvent(self, event) -> None:
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
-        stage = QPainterPath()
-        stage.addRoundedRect(QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5), 10, 10)
-        painter.fillPath(stage, QColor(theme.STAGE))
-        rect = self.picture_rect()
-        if rect.isEmpty():
-            return
-        painter.fillRect(rect, theme.checker_brush())
-        painter.drawImage(rect, self._image)
-        painter.setPen(QPen(QColor(128, 120, 140, 90), 1))
-        painter.setBrush(Qt.BrushStyle.NoBrush)
-        painter.drawRect(rect.adjusted(-0.5, -0.5, 0.5, 0.5))
-        painter.save()
-        painter.setClipRect(rect)
-        if self.show_left_out:
-            for left, top, right, bottom in self._left_out:
-                box = QRectF(rect.x() + left * rect.width(), rect.y() + top * rect.height(), (right - left) * rect.width(), (bottom - top) * rect.height())
-                painter.setBrush(Qt.BrushStyle.NoBrush)
-                painter.setPen(QPen(QColor(0, 0, 0, 150), 3))
-                painter.drawRect(box)
-                painter.setPen(QPen(QColor("white"), 1.5, Qt.PenStyle.DashLine))
-                painter.drawRect(box)
-                whole = (right - left) * (bottom - top) >= rules.WHOLE_PICTURE
-                if not whole and box.width() > 110 and box.height() > 30:  # no chip on a box over everything
-                    tag = QRectF(box.x() + 6, box.y() + 6, 98, 20)
-                    painter.setPen(Qt.PenStyle.NoPen)
-                    painter.setBrush(QColor(20, 16, 28, 205))
-                    painter.drawRoundedRect(tag, 5, 5)
-                    painter.setFont(theme.small_font(8))
-                    painter.setPen(QColor("white"))
-                    painter.drawText(tag, Qt.AlignmentFlag.AlignCenter, "Not recolored")
-        if self._drag_from is not None and self._drag_to is not None:
-            painter.setPen(QPen(QColor(theme.ACCENT), 2, Qt.PenStyle.DashLine))
-            painter.setBrush(QColor(90, 60, 176, 40))
-            painter.drawRect(QRectF(self._drag_from, self._drag_to).normalized())
-        painter.restore()
-
-
-# ======================================================================================
-# The empty state
-# ======================================================================================
-
-
-class DropZone(QFrame):
-    """The dashed area of the empty state. The window passes dropped files to the page."""
-
-    def __init__(self, parent: Optional[QWidget] = None) -> None:
-        super().__init__(parent)
-        self._active = False
-        self.setMinimumHeight(150)
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(24, 22, 24, 22)
-        layout.setSpacing(12)
-        layout.addStretch(1)
-        self.label = QLabel("Drop a file here: PSD, AI, PDF, PNG, JPG")
-        self.label.setProperty("strong", True)
-        self.label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        layout.addWidget(self.label)
-        self.open_button = QPushButton("Open file…")
-        self.open_button.setProperty("primary", True)
-        self.open_button.setToolTip("Open a Photoshop, Illustrator, PDF or picture file from this computer (Ctrl+O)")
-        layout.addWidget(self.open_button, 0, Qt.AlignmentFlag.AlignHCenter)
-        layout.addStretch(1)
-
-    def set_active(self, active: bool) -> None:
-        if active != self._active:
-            self._active = active
-            self.update()
-
-    def paintEvent(self, event) -> None:
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        frame = QRectF(self.rect()).adjusted(1, 1, -1, -1)
-        painter.setPen(QPen(QColor(theme.ACCENT if self._active else theme.ACCENT_SOFT), 1.6, Qt.PenStyle.DashLine))
-        painter.setBrush(QColor(theme.TINT if self._active else theme.PANEL_TINT))
-        painter.drawRoundedRect(frame, 14, 14)
-
-
-def _steps_row() -> QWidget:
-    """ "1 Open your file › 2 Try palettes on it › 3 Export the same file type"."""
-    row = QWidget()
-    box = QHBoxLayout(row)
-    box.setContentsMargins(0, 0, 0, 0)
-    box.setSpacing(8)
-    box.addStretch(1)
-    for number, text in enumerate(("Open your file", "Try palettes on it", "Export the same file type"), 1):
-        if number > 1:
-            arrow = QLabel("›")
-            arrow.setProperty("small", True)
-            box.addWidget(arrow)
-        badge = QLabel(str(number))
-        badge.setProperty("step", True)
-        badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        badge.setFixedSize(22, 22)
-        box.addWidget(badge)
-        box.addWidget(QLabel(text))
-    box.addStretch(1)
-    return row
+UPLOAD_LIMIT = project_file.UPLOAD_LIMIT  # longest side of the picture worked on, in pixels
 
 
 # ======================================================================================
@@ -287,7 +77,7 @@ def _steps_row() -> QWidget:
 # ======================================================================================
 
 
-class ProjectPage(QWidget):
+class ProjectPage(ProjectFiles, ProjectExports, ExactPreview, QWidget):
     """The whole "Your project" tab. See the module docstring."""
 
     notify = Signal(str)  # a short confirmation for the window to show
@@ -337,6 +127,10 @@ class ProjectPage(QWidget):
         # Background work and links
         self._export_tasks: dict[int, Task] = {}
         self._open_tasks: dict[int, Task] = {}
+        self._analysis_tasks: dict[int, Task] = {}  # the main colors found again (boxes), off the window's thread
+        self._latest_page = 0  # the newest "show another page" task
+        self._doc_lock = threading.Lock()  # one thread at a time reads the open document
+        self._after: tuple = ((), None)  # the last After picture and the choices it shows
         self._task_id = 0
         self._latest_open = 0
         self._links: dict[str, Any] = {}
@@ -645,17 +439,17 @@ class ProjectPage(QWidget):
 
         # --- wiring ---------------------------------------------------------------------
         self.open_another_button.clicked.connect(self.open_dialog)
-        self.page_spin.valueChanged.connect(lambda value: self.show_page(value - 1))
+        self.page_spin.valueChanged.connect(lambda value: self.show_page_later(value - 1))
         self.before_button.clicked.connect(lambda: self.set_before(True))
         self.after_button.clicked.connect(lambda: self.set_before(False))
         self.grey_button.clicked.connect(lambda: self.set_greyscale(True))
         self.leave_area_action.triggered.connect(self._explain_boxes)
-        self.forget_boxes_action.triggered.connect(self.forget_boxes)
+        self.forget_boxes_action.triggered.connect(self.forget_boxes_later)
         self.keep_all_action.triggered.connect(self.keep_all)
         self.suggest_action.triggered.connect(self.suggest_jobs)
         self.copy_preview_action.triggered.connect(self.copy_preview)
         self.save_preview_action.triggered.connect(self.save_preview_dialog)
-        self.canvas.boxDrawn.connect(lambda left, top, right, bottom: self.leave_out((left, top, right, bottom)))
+        self.canvas.boxDrawn.connect(lambda left, top, right, bottom: self.leave_out_later((left, top, right, bottom)))
         self.palette_combo.activated.connect(self._palette_picked)
         self.role_chooser.changed.connect(self._roles_changed)
         self.roles_toggle.toggled.connect(self._toggle_roles)
@@ -806,279 +600,6 @@ class ProjectPage(QWidget):
     def _toggle_roles(self, open_: bool) -> None:
         self.role_chooser.setVisible(open_)
         self.roles_toggle.setText("Hide the roles" if open_ else "Change which color plays each role…")
-
-    # ----------------------------------------------------------------------------------
-    # The open file
-    # ----------------------------------------------------------------------------------
-
-    def has_upload(self) -> bool:
-        return self._layers is not None
-
-    def file_name(self) -> str:
-        return self._upload_name
-
-    def source_format(self) -> str:
-        return rules.source_format(self._upload_path)
-
-    def set_upload(self, rgba: Optional[np.ndarray], name: str = "", known: Optional[list] = None) -> None:
-        """Work on a picture that is not a file (RGBA array); None empties the tab.
-
-        `known` is where the picture's photos are (boxes as fractions), when that is known.
-        """
-        self.close_document()
-        self._upload_path, self._upload_page = "", 0
-        facts = rules.read_facts("", None, 0, rgba, name) if rgba is not None else rules.FileFacts("")
-        self._set_picture(rgba, name, known, facts)
-
-    def _set_picture(
-        self, rgba: Optional[np.ndarray], name: str, known: Optional[list], facts: rules.FileFacts, photos=None, pictures=None
-    ) -> None:
-        self._manual = []
-        self._jobs = []
-        self._before = False
-        self._grey = False
-        self._exact_image, self._exact_key, self._exact_failed = None, (), ()
-        self._facts = facts
-        self._extended = []
-        self.hide_report()
-        if rgba is None:
-            self._source, self._known, self._upload_name, self._found = None, None, "", []
-            self._doc_photos = self._doc_pictures = None
-            self._before_image = None
-            self._ideas = []
-            self._analyze()
-            self._refresh_choices()
-            return
-        self._source = _shrink(rgba)
-        self._known, self._upload_name = known, name
-        self._doc_photos = fit.scaled_mask(photos, self._source.shape[:2]) if photos is not None else None
-        self._doc_pictures = fit.scaled_mask(pictures, self._source.shape[:2]) if pictures is not None else None
-        judged = self._document is not None and getattr(self._document, "photos_judged", False)
-        self._found = designer.photo_boxes(self._source, known, judged=judged)
-        self._before_image = _qimage(self._source)
-        self.empty_message.hide()
-        self._analyze(new_picture=True)
-
-    def _analyze(self, new_picture: bool = False) -> None:
-        """Find the main colors of the picture. Photos never take the color moves (they are kept,
-        turned gray or toned, `set_photo_mode`), and neither do the boxes drawn by hand. When
-        Photoshop writes the file, every pixel layer and smart object stays (`pictures_stay`)."""
-        previous = dict(zip(self._layers.colors, self._jobs)) if self._layers is not None and not new_picture else {}
-        if self._source is None:
-            self._layers, self._jobs, self._left_out, self._whole, self._everything_left_out = None, [], [], False, False
-            self._photo_area = self._manual_mask = None
-        else:
-            shape = self._source.shape[:2]
-            manual = [tuple(box) for box in self._manual]
-            boxes, self._whole = rules.leave_out(shape, self._found, manual, False, self._known)
-            automatic = [box for box in boxes if box not in manual]
-            self._manual_mask = designer.boxes_mask(shape, manual) if manual else None
-            photo: Optional[np.ndarray]
-            if self._layers_stay():
-                # Exactly what Photoshop leaves alone, so no whole-picture guess.
-                photo, self._whole, automatic = (self._doc_pictures.copy() if self._doc_pictures is not None else None), False, []
-            elif self._doc_photos is not None:
-                photo = self._doc_photos.copy()
-                if float(photo.mean()) >= rules.WHOLE_PICTURE:
-                    photo, self._whole, automatic = None, True, []
-            else:
-                photo = designer.boxes_mask(shape, automatic) if automatic else None
-            if photo is not None and self._manual_mask is not None:
-                photo &= ~self._manual_mask
-            self._photo_area = photo if photo is not None and photo.any() else None
-            self._left_out = manual + automatic
-            mask = self._manual_mask
-            if self._photo_area is not None:
-                mask = self._photo_area if mask is None else (mask | self._photo_area)
-            self._everything_left_out = mask is not None and bool(mask.all())
-            self._layers = designer.find_layers(self._source, count=fit.MAIN_COLORS, exclude=mask)
-            suggested = fit.suggest_jobs(self._layers, designer.assign_roles(["#FFFFFF", "#000000"]))
-            if new_picture:
-                self._jobs = suggested
-                # Ideas from the file's color groups only: shading and specks follow their ends anyway.
-                groups = sorted(fit.color_groups(self._layers)) or list(range(len(self._layers.colors)))
-                self._ideas = rules.ideas_from_file([self._layers.colors[i] for i in groups], [suggested[i] for i in groups])
-                self.role_chooser.set_variant(rules.starting_variant(self._layers.colors))
-                self._refresh_choices(new_picture=True)
-            else:
-                jobs = []
-                for color, guess in zip(self._layers.colors, suggested):
-                    # Keep a choice already made for (nearly) the same color.
-                    near = min(previous, key=lambda old: designer.oklab_distance(old, color), default=None)
-                    jobs.append(previous[near] if near is not None and designer.oklab_distance(near, color) < 0.03 else guess)
-                self._jobs = jobs
-        self.canvas.set_left_out([tuple(box) for box in self._manual])
-        self._needs_key = ()
-        self._build_mapping()
-        self._show()
-
-    def close_document(self) -> None:
-        if self._document is not None:
-            self._document.close()
-        self._document = None
-        for link in {id(link): link for link in self._links.values()}.values():
-            forget = getattr(link, "forget_previews", None)
-            if callable(forget):
-                try:
-                    forget()  # the temporary copy the program drew exact previews on
-                except Exception:  # noqa: BLE001 - tidying up must never stop a file from closing
-                    LOG.warning("The temporary preview copy could not be deleted", exc_info=True)
-
-    def show_page(self, page: int) -> None:
-        """Work on another page or artboard of the open document."""
-        document = self._document
-        if document is None or not 0 <= page < document.page_count or self._syncing:
-            return
-        try:
-            rgba = document.render(page, UPLOAD_LIMIT)
-        except ImageError as error:
-            self.status.emit(str(error), True)
-            return
-        label = document.name if document.page_count == 1 else f"{document.name}, {document.page_names[page]}"
-        known = document.image_boxes(page) if document.kind != "Image" else None
-        photos = document.photo_mask(page, rgba.shape[:2])
-        pictures = document.picture_mask(page, rgba.shape[:2])
-        self._upload_page = page
-        self._set_picture(rgba, label, known, rules.read_facts(self._upload_path, document, page, rgba, document.name), photos, pictures)
-        if document.note:
-            self.status.emit(document.note, False)
-
-    def _idml_readable(self) -> bool:
-        link = self._links.get("idml")
-        return link is not None and callable(getattr(link, "preview", None)) and self._link_ok.get("idml", False)
-
-    def _read(self, path: str, progress=None, cancelled=None) -> _Opened:
-        """Read a file (on any thread). Raises ImageError with a message for the person."""
-        suffix = Path(path).suffix.lower()
-        name = Path(path).name
-        if suffix in (".indd", ".idml"):
-            key = suffix[1:]
-            link = self._links.get(key)
-            preview = getattr(link, "preview", None)
-            if link is not None and callable(preview) and self._link_ok.get(key, False):
-                rgba = np.ascontiguousarray(preview(path, progress, cancelled), dtype=np.uint8)
-                return _Opened(path, None, rgba, name, None, rules.FileFacts(name, int(rgba.shape[1]), int(rgba.shape[0])))
-            raise ImageError(rules.indd_message(self._idml_readable()) if key == "indd" else rules.IDML_NOT_YET)
-        if documents.is_document(path):
-            document = documents.open_document(path)
-            try:
-                rgba = document.render(0, UPLOAD_LIMIT)
-                known = document.image_boxes(0) if document.kind != "Image" else None
-                facts = rules.read_facts(path, document, 0, rgba, name)
-                if progress is not None:
-                    progress(0.7, f"Finding the photos in {name}…")
-                photos = document.photo_mask(0, rgba.shape[:2])
-                pictures = document.picture_mask(0, rgba.shape[:2])
-            except Exception:
-                document.close()
-                raise
-            label = document.name if document.page_count == 1 else f"{document.name}, {document.page_names[0]}"
-            return _Opened(path, document, rgba, label, known, facts, document.note, photos, pictures)
-        loaded = load_image(path)
-        return _Opened(path, None, loaded.rgba, loaded.name, None, rules.read_facts(path, None, 0, loaded.rgba, loaded.name))
-
-    def _apply_opened(self, opened: _Opened) -> None:
-        self.close_document()
-        self._document = opened.document
-        self._upload_path, self._upload_page = opened.path, 0
-        self.last_dir = str(Path(opened.path).parent)
-        self._syncing = True
-        self.page_spin.setRange(1, opened.document.page_count if opened.document is not None else 1)
-        self.page_spin.setValue(1)
-        self._syncing = False
-        self._set_picture(opened.rgba, opened.name, opened.known, opened.facts, opened.photos, opened.pictures)
-        message = f"{Path(opened.path).name} is ready. Try palettes on it, then export."
-        self.status.emit(f"{message} {opened.note}".strip(), False)
-
-    def _open_failed_message(self, text: str) -> None:
-        self.status.emit(text, True)
-        if self._layers is None:
-            self.empty_message.setText(text)
-            self.empty_message.show()
-
-    def load_upload(self, path) -> bool:
-        """Open a design file or picture now (the plain method behind Open file…)."""
-        try:
-            opened = self._read(str(path))
-        except ImageError as error:
-            self._open_failed_message(str(error))
-            return False
-        self._apply_opened(opened)
-        return True
-
-    def open_file(self, path) -> None:
-        """Open a file in the background; the window stays responsive. A newer open wins."""
-        path = str(path)
-        name = Path(path).name
-
-        def work(progress, cancelled):
-            progress(0.05, f"Opening {name}…")
-            return self._read(path, progress, cancelled)
-
-        task = self._start(work, self._opened, self._open_failed, self._open_tasks)
-        self._latest_open = task.task_id
-        self.status.emit(f"Opening {name}…", False)
-
-    def _opened(self, task_id: int, opened) -> None:
-        self._finish(task_id, self._open_tasks)
-        if task_id != self._latest_open:
-            if opened.document is not None:
-                opened.document.close()  # an older open, replaced by a newer one
-            return
-        self._apply_opened(opened)
-
-    def _open_failed(self, task_id: int, error) -> None:
-        self._finish(task_id, self._open_tasks)
-        if task_id != self._latest_open:
-            return
-        if error is None:
-            self.status.emit("Cancelled.", False)
-        elif isinstance(error, ImageError):
-            self._open_failed_message(str(error))
-        elif isinstance(error, MemoryError):
-            self._open_failed_message("There was not enough memory to open this file.")
-        else:
-            self._open_failed_message(f"This file could not be opened: {error}")
-
-    def open_patterns(self) -> str:
-        extensions = list(rules.OPEN_EXTENSIONS) + [".indd"]
-        if self._idml_readable():
-            extensions.append(".idml")
-        return " ".join(f"*{extension}" for extension in extensions)
-
-    def open_dialog(self) -> None:
-        path, _ = QFileDialog.getOpenFileName(
-            self,
-            "Open your design file",
-            self.last_dir,
-            f"Design files and pictures ({self.open_patterns()});;All files (*)",
-        )
-        if path:
-            self.open_file(path)
-
-    def open_sample(self) -> None:
-        """The app's sample picture, for trying the tab without a file of your own."""
-        self.set_upload(sample_image(), SAMPLE_NAME)
-        self.status.emit("This is the sample. Open your own file whenever you are ready.", False)
-
-    def paste(self) -> None:
-        """A picture or a file from the clipboard."""
-        clipboard = QGuiApplication.clipboard()
-        mime = clipboard.mimeData()
-        if mime is not None and mime.hasUrls():
-            files = [url.toLocalFile() for url in mime.urls() if url.isLocalFile()]
-            if files:
-                self.open_file(files[0])
-                return
-        if mime is not None and mime.hasImage():
-            image = clipboard.image()
-            if not image.isNull():
-                self.set_upload(qimage_to_rgba(image), "Pasted image")
-                return
-        self.notify.emit("The clipboard has no picture or file.")
-
-    def set_drop_active(self, active: bool) -> None:
-        self.drop_zone.set_active(active)
 
     # ----------------------------------------------------------------------------------
     # Colors in your file
@@ -1270,17 +791,21 @@ class ProjectPage(QWidget):
         then the photos kept, turned gray or toned. In the Greyscale view: the design in gray."""
         if self._layers is None:
             return None
+        targets, mode = self.targets(), self.photo_mode()
+        key = (id(self._layers), id(self._photo_area), id(self._manual_mask), self._grey, tuple(targets), mode)
+        if self._after[0] == key and self._after[1] is not None:
+            return self._after[1]  # Before/After and other redraws do not recolor again
         if self._grey:
             keep = self._photo_area
             if self._manual_mask is not None:
                 keep = self._manual_mask if keep is None else (keep | self._manual_mask)
-            return fit.greyscale_image(self._layers.rgba, keep)
-        targets = self.targets()
-        out = designer.recolor(self._layers, targets)
-        mode = self.photo_mode()
-        if self._photo_area is not None and mode != "keep":
-            table = tonemap.Table(self._layers.colors, targets)
-            out = fit.tone_photos(out, self._photo_area, mode, table.ramp if table.changes else None)
+            out = fit.greyscale_image(self._layers.rgba, keep)
+        else:
+            out = designer.recolor(self._layers, targets)
+            if self._photo_area is not None and mode != "keep":
+                table = tonemap.Table(self._layers.colors, targets)
+                out = fit.tone_photos(out, self._photo_area, mode, table.ramp if table.changes else None)
+        self._after = (key, out)
         return out
 
     # ----------------------------------------------------------------------------------
@@ -1343,6 +868,17 @@ class ProjectPage(QWidget):
             self._manual = []
             self._analyze()
 
+    def leave_out_later(self, box) -> None:
+        """`leave_out` without holding up the window (what the picture's drag does)."""
+        if self._source is not None:
+            self._manual.append(tuple(float(value) for value in box))
+            self._analyze_later()
+
+    def forget_boxes_later(self) -> None:
+        if self._manual:
+            self._manual = []
+            self._analyze_later()
+
     def _explain_boxes(self) -> None:
         self.set_before(False)
         self.notify.emit("Drag a box over the picture. What is inside keeps its colors.")
@@ -1372,7 +908,7 @@ class ProjectPage(QWidget):
         loaded = self._layers is not None
         self.stack.setCurrentWidget(self.work_page if loaded else self.empty_page)
         roles = self.roles()
-        busy = bool(self._export_tasks)
+        busy = bool(self._export_tasks or self._analysis_tasks)  # no export while the colors are being found again
         for action in (self.copy_preview_action, self.save_preview_action):
             action.setEnabled(loaded)
         self.forget_boxes_action.setEnabled(bool(self._manual))
@@ -1528,33 +1064,6 @@ class ProjectPage(QWidget):
         self.notify.emit(f"Added {len(colors) - len(base.colors)} colors. Each part of the file can now get its own.")
         return key
 
-    def _export_tip(self, source: str, app: bool) -> str:
-        if app:
-            program = rules.APP_NAMES[source]
-            return f"{program} on this computer writes a recolored copy beside your file. Your original is never changed."
-        if source == "ai":
-            return "Illustrator's own format can only be written by Illustrator, so this saves a PDF that Illustrator opens."
-        if source in ("psd", "psb"):
-            return "Save a recolored copy of your Photoshop file, with its layers. Your original is never changed."
-        return "Save the recolored file at full size, in the format it came in. Your original is never changed."
-
-    def _rebuild_export_menu(self, source: str, app: bool) -> None:
-        menu = self.export_menu
-        menu.clear()
-        formats = self.export_formats()
-        others = formats if app else formats[1:]
-        for key in others:
-            action = menu.addAction(f"Export as {file_export.SHORT_NAMES[key]}…  ({file_export.label(key, source)})")
-            action.triggered.connect(lambda _=False, k=key: self.export_file_dialog(k))
-        grey = menu.addAction("Export greyscale copy…")
-        grey.setToolTip("The same file with every color in gray by its lightness; photos stay as they are.")
-        grey.setEnabled(app or source != "indd")
-        grey.triggered.connect(self.export_greyscale)
-        menu.addSeparator()
-        swatches = menu.addAction("Export palette swatches (.ase)…")
-        swatches.setEnabled(bool(self._colors))
-        swatches.triggered.connect(self.export_swatches_dialog)
-
     # ----------------------------------------------------------------------------------
     # Copying and saving the preview
     # ----------------------------------------------------------------------------------
@@ -1563,102 +1072,6 @@ class ProjectPage(QWidget):
         """The recolored picture at the size it is worked on (the program's own when it is on show)."""
         pixels = self.shown_pixels()
         return _qimage(pixels) if pixels is not None else QImage()
-
-    # ----------------------------------------------------------------------------------
-    # Preview = export (launch plan P1): the design program draws the picture of the result
-    # ----------------------------------------------------------------------------------
-
-    def exact_possible(self) -> bool:
-        """True when the program that writes the export can also draw its picture: a Photoshop
-        file of one page, with Photoshop on this computer."""
-        link = self.app_link()
-        return (
-            link is not None
-            and callable(getattr(link, "exact_preview", None))
-            and self._layers is not None
-            and bool(self._upload_path)
-            and self.source_format() in ("psd", "psb")
-            and (self._document is None or self._document.page_count == 1)
-        )
-
-    def _exact_wanted(self) -> tuple:
-        """The choices a picture of the result depends on."""
-        if self._layers is None:
-            return ()
-        return (self._upload_path, self._upload_page, tuple(self._layers.colors), tuple(self.targets()), self._grey)
-
-    def exact_showing(self) -> bool:
-        """True when the program's picture of today's choices is ready."""
-        return bool(self._exact_key) and self._exact_image is not None and self.exact_possible() and self._exact_key == self._exact_wanted()
-
-    def exact_state(self) -> str:
-        """Where the program's picture is: "shown", "drawing" or "" (see `core.project.accuracy_line`)."""
-        if self.exact_showing():
-            return "shown"
-        return "drawing" if self._preview_tasks and self.exact_possible() else ""
-
-    def is_drawing(self) -> bool:
-        """True while the program draws a picture, or is about to."""
-        return bool(self._preview_tasks) or self._exact_timer.isActive()
-
-    def shown_pixels(self) -> Optional[np.ndarray]:
-        """The After picture: the program's own when it has drawn today's choices, else Colorroom's."""
-        return self._exact_image if self.exact_showing() else self.recolored()
-
-    def show_exact(self) -> None:
-        """Ask the design program for the picture of the result, from now on after every change."""
-        if not self.exact_possible():
-            return
-        program = rules.APP_NAMES.get(self.source_format(), "The program")
-        if not self._exact_on and self.confirm_preview is not None and not self.confirm_preview(program, Path(self._upload_path).name):
-            return
-        self._exact_on = True
-        self._exact_failed = ()
-        self._exact_due()
-        self._show()
-
-    def _exact_due(self) -> None:
-        self._exact_timer.stop()
-        wanted = self._exact_wanted()
-        if not self._exact_on or not self.exact_possible() or self.exact_showing() or self._exact_failed == wanted:
-            return
-        if self._preview_tasks:
-            return  # one at a time: `_exact_finished` asks again when the choices moved on
-        link, request = self.app_link(), self.export_request(self._grey)
-        if request is None:
-            return
-
-        def work(progress, cancelled):
-            return link.exact_preview(request, progress, cancelled)
-
-        self._task_id += 1
-        task = Task(self._task_id, work)
-        task.signals.finished.connect(self._exact_finished)
-        task.signals.failed.connect(self._exact_stopped)
-        self._preview_tasks[task.task_id] = task
-        self._exact_running = wanted
-        QThreadPool.globalInstance().start(task)
-
-    def _exact_finished(self, task_id: int, picture) -> None:
-        if self._preview_tasks.pop(task_id, None) is None:
-            return
-        if self._exact_running and self._exact_running[:3] == self._exact_wanted()[:3]:  # still the same file and colors
-            # None: the export would change nothing, so its picture is the file as it is.
-            self._exact_image = picture if picture is not None else self._source
-            self._exact_key = self._exact_running
-        self._exact_running = ()
-        self._show()  # asks again when the choices moved on meanwhile
-
-    def _exact_stopped(self, task_id: int, error) -> None:
-        if self._preview_tasks.pop(task_id, None) is None:
-            return
-        failed, self._exact_running = self._exact_running, ()
-        if error is not None:
-            self._exact_failed = failed
-            known = type(error).__name__.endswith(("BridgeError", "NotAvailable", "AppBusy"))
-            program = rules.APP_NAMES.get(self.source_format(), "The program")
-            self.status.emit(str(error) if known else f"{program} could not draw the exact preview: {error}", True)
-        self._show()
 
     def copy_preview(self) -> None:
         if self._layers is not None:
@@ -1712,225 +1125,6 @@ class ProjectPage(QWidget):
         return self.app_link() is not None
 
     # ----------------------------------------------------------------------------------
-    # Exporting
-    # ----------------------------------------------------------------------------------
-
-    def export_formats(self) -> list[str]:
-        """The formats Colorroom itself writes for this file; the first is the one it came in."""
-        return rules.export_formats(self.source_format())
-
-    def _recipe(self, greyscale: bool = False) -> file_export.Recipe:
-        assert self._layers is not None
-        return file_export.Recipe(
-            list(self._layers.colors),
-            self.targets(),
-            [tuple(box) for box in self._manual],
-            list(self._layers.blends),
-            list(self._layers.flat),
-            photos=self.photo_mode(),
-            photo_mask=None if self._photo_area is None else self._photo_area.copy(),
-            greyscale=greyscale,
-        )
-
-    def export_greyscale(self) -> None:
-        """Export greyscale copy… (R10): the program writes it, or Colorroom asks where."""
-        if self._layers is None or self._export_tasks:
-            return
-        if self.app_found():
-            self.export_with_app(greyscale=True)
-        elif self.source_format() != "indd":
-            self.export_file_dialog(greyscale=True)
-
-    def _export_work(self, path, key: Optional[str] = None, greyscale: bool = False):
-        """(target, work): `work(progress, cancelled)` saves the file and returns its report."""
-        formats = self.export_formats()
-        target = Path(str(path))
-        typed = file_export.source_format(target)
-        if typed in formats:
-            key = typed  # the ending the person typed wins
-        elif key not in formats:
-            key = formats[0]
-        if typed != key:
-            target = target.with_name(target.name + file_export.FORMATS[key][1])
-        recipe = self._recipe(greyscale)
-        source, page = self._upload_path, self._upload_page
-        fallback = None if source else self._source
-
-        def work(progress=None, cancelled=None):
-            return file_export.export_upload(source, recipe, target, key, page, fallback, progress, cancelled)
-
-        return target, work
-
-    def export_file(self, path, key: Optional[str] = None, greyscale: bool = False):
-        """Save the recolored file to `path` now (the format follows its ending, or `key`);
-        `greyscale` saves the greyscale copy instead."""
-        if self._layers is None:
-            return None
-        _, work = self._export_work(path, key, greyscale)
-        try:
-            report = work()
-        except ImageError as error:
-            self.status.emit(str(error), True)
-            return None
-        self._export_done(report)
-        return report
-
-    def export_primary(self) -> None:
-        """The Export button (and Ctrl+E): the app writes the file, or Colorroom asks where."""
-        if self._layers is None or self._export_tasks:
-            return
-        if self.app_found():
-            self.export_with_app()
-        elif self.source_format() != "indd":
-            self.export_file_dialog()
-
-    def export_file_dialog(self, key: Optional[str] = None, greyscale: bool = False) -> None:
-        if self._layers is None or self._export_tasks:
-            return
-        source = file_export.source_format(self._upload_path)
-        formats = self.export_formats()
-        first = key if key in formats else formats[0]
-        patterns = {"jpg": "*.jpg *.jpeg", "tiff": "*.tif *.tiff"}
-        filters = {key: f"{file_export.label(key, source)} ({patterns.get(key, '*' + file_export.FORMATS[key][1])})" for key in formats}
-        order = [first, *(key for key in formats if key != first)]
-        start = file_export.default_target(self._upload_path, first, self.last_dir, "Grey" if greyscale else "")
-        title = "Export a greyscale copy" if greyscale else "Export the recolored file"
-        path, chosen = QFileDialog.getSaveFileName(self, title, str(start), ";;".join(filters[key] for key in order), filters[first])
-        if not path:
-            return
-        picked = next((key for key, text in filters.items() if text == chosen), first)
-        target, work = self._export_work(path, picked, greyscale)
-        self._start(work, self._export_finished, self._export_failed, self._export_tasks)
-        self.status.emit(f"Saving {target.name}…", False)
-        self._show()
-
-    def export_request(self, greyscale: bool = False) -> Optional[rules.ExportRequest]:
-        """What an app link is given (see `core.project.ExportRequest`)."""
-        if self._layers is None or not self._upload_path:
-            return None
-        roles = self.roles()
-        return rules.ExportRequest(
-            self._upload_path,
-            self.source_format(),
-            self._upload_page,
-            self._recipe(greyscale),
-            rules.suggested_target(self._upload_path),
-            tuple(self._colors),
-            roles.as_dict() if roles is not None else {},
-            "Grey" if greyscale else "A",
-        )
-
-    def export_with_app(self, greyscale: bool = False) -> None:
-        link, request = self.app_link(), self.export_request(greyscale)
-        if link is None or request is None or self._export_tasks:
-            return
-        program = rules.APP_NAMES.get(request.source_format, "The program")
-        if self.confirm_app is not None and not self.confirm_app(program, Path(request.source_path).name):
-            return
-
-        def work(progress, cancelled):
-            progress(0.02, f"{program} is recoloring a copy of {Path(request.source_path).name}…")
-            return rules.run_app_link(link, request, progress, cancelled)
-
-        self._start(work, self._export_finished, self._export_failed, self._export_tasks)
-        self.status.emit(f"Sending the colors to {program}…", False)
-        self._show()
-
-    def _export_done(self, report) -> None:
-        self.last_report = report
-        summary, _, saved, ok = rules.report_parts(report)
-        if saved:
-            self.last_dir = str(Path(saved).parent)
-        self.status.emit(summary.splitlines()[0] if summary else "Export finished.", not ok)
-        self.show_report(report)
-
-    def _export_finished(self, task_id: int, report) -> None:
-        self._finish(task_id, self._export_tasks)
-        self._export_done(report)
-        self._show()
-
-    def _export_failed(self, task_id: int, error) -> None:
-        self._finish(task_id, self._export_tasks)
-        self._show()
-        if error is None:
-            self.status.emit("Export cancelled.", False)
-        else:
-            known = isinstance(error, ImageError) or type(error).__name__.endswith(("BridgeError", "NotAvailable", "AppBusy"))
-            self.status.emit(str(error) if known else f"The file could not be saved: {error}", True)
-
-    def export_swatches(self, path) -> bool:
-        """Save the palette being tried as Adobe swatches (.ase), with the existing palette code."""
-        if not self._colors:
-            return False
-        target = Path(path)
-        if target.suffix.lower() != ".ase":
-            target = target.with_name(target.name + ".ase")
-        try:
-            save_palette(self._colors, target, self.palette_label() or "Colorroom palette", self._names)
-        except (OSError, ValueError) as error:
-            self.status.emit(f"The swatches could not be saved: {error}", True)
-            return False
-        self.last_dir = str(target.parent)
-        self.status.emit(f"Swatches saved: {target}  To load them in Photoshop: Window > Swatches, then the panel menu > Import Swatches.", False)
-        self.notify.emit(f"Saved {target.name}")
-        return True
-
-    def export_swatches_dialog(self) -> None:
-        if not self._colors:
-            return
-        name = designer.slug(self.palette_label(), "palette")
-        start = str(Path(self.last_dir or str(Path.home())) / f"{name}.ase")
-        path, _ = QFileDialog.getSaveFileName(self, "Export palette swatches", start, "Adobe Swatch Exchange (*.ase)")
-        if path:
-            self.export_swatches(path)
-
-    # ----------------------------------------------------------------------------------
-    # The report card
-    # ----------------------------------------------------------------------------------
-
-    def show_report(self, report) -> None:
-        summary, details, saved, ok = rules.report_parts(report)
-        lines = summary.splitlines() or ["Export finished."]
-        self.report_title.setText(lines[0])
-        self.report_summary.setText("\n".join(lines[1:]))
-        self.report_summary.setVisible(len(lines) > 1)
-        extra = details if details and details.strip() != summary.strip() else ""
-        self.report_details.setText(extra)
-        self.report_details_button.setVisible(bool(extra))
-        self.report_details_button.setChecked(False)
-        self.show_folder_button.setEnabled(bool(saved))
-        self.report_card.setProperty("problem", not ok)
-        refresh_style(self.report_card)
-        self.report_card.show()
-
-    def hide_report(self) -> None:
-        self.report_card.hide()
-
-    def _toggle_report_details(self, open_: bool) -> None:
-        self.report_scroll.setVisible(open_)
-        self.report_details_button.setText("Hide details" if open_ else "Show details")
-
-    def report_text(self) -> str:
-        if self.last_report is None:
-            return ""
-        summary, details, _, _ = rules.report_parts(self.last_report)
-        return details or summary
-
-    def copy_report(self) -> None:
-        if self.last_report is not None:
-            QGuiApplication.clipboard().setText(self.report_text())
-            self.notify.emit("Report copied")
-
-    def show_in_folder(self) -> bool:
-        """Open the folder of the exported file in the file manager."""
-        if self.last_report is None:
-            return False
-        saved = rules.report_parts(self.last_report)[2]
-        if not saved:
-            return False
-        return QDesktopServices.openUrl(QUrl.fromLocalFile(str(Path(saved).parent)))
-
-    # ----------------------------------------------------------------------------------
     # Background work
     # ----------------------------------------------------------------------------------
 
@@ -1951,9 +1145,9 @@ class ProjectPage(QWidget):
             self.busy.emit(False)
 
     def is_busy(self) -> bool:
-        return bool(self._export_tasks or self._open_tasks)
+        return bool(self._export_tasks or self._open_tasks or self._analysis_tasks)
 
     def cancel_work(self) -> None:
         self._exact_timer.stop()
-        for task in (*self._export_tasks.values(), *self._open_tasks.values(), *self._preview_tasks.values()):
+        for task in (*self._export_tasks.values(), *self._open_tasks.values(), *self._analysis_tasks.values(), *self._preview_tasks.values()):
             task.cancel()

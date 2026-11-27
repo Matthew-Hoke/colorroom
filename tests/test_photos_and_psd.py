@@ -190,6 +190,16 @@ def settle(app, seconds: float = 0.05) -> None:
         time.sleep(0.005)
 
 
+def wait_project(app, project, timeout: float = 30) -> None:
+    """Until the Your project tab finished its background work (the main colors, a page)."""
+    deadline = time.monotonic() + timeout
+    while project.is_busy():
+        app.processEvents()
+        time.sleep(0.005)
+        assert time.monotonic() < deadline, "Your project did not get ready in time"
+    app.processEvents()
+
+
 def wait_idle(app, window, timeout: float = 40) -> None:
     deadline = time.monotonic() + timeout
     while window.index is None or window.is_busy():
@@ -269,6 +279,10 @@ def test_dragging_a_box_leaves_that_area_alone(app, window, tmp_path):
     project.set_job(0, "Accent")  # a choice the user made by hand
     chosen = dict(zip(project._layers.colors, project.jobs()))
     project.canvas.boxDrawn.emit(0.5, 0.0, 1.0, 1.0)  # drag over the right half
+    assert project.is_busy() and not project.export_button.isEnabled()  # found again in the background
+    assert project.canvas._left_out == [(0.5, 0.0, 1.0, 1.0)]  # the box itself shows at once
+    wait_project(app, project)
+    assert project.export_button.isEnabled()
     assert project.left_out() == [(0.5, 0.0, 1.0, 1.0)] and project.forget_boxes_action.isEnabled()
     assert np.array_equal(project.recolored()[:, 150:], flat[:, 150:])  # exactly as it was
     for color, job in zip(project._layers.colors, project.jobs()):  # earlier choices survive
@@ -278,6 +292,7 @@ def test_dragging_a_box_leaves_that_area_alone(app, window, tmp_path):
     assert project.left_out() == [(0.5, 0.0, 1.0, 1.0)]
     assert np.array_equal(project.recolored()[:, 150:], flat[:, 150:])
     project.forget_boxes_action.trigger()  # More > Forget my boxes
+    wait_project(app, project)
     assert project.left_out() == [] and not np.array_equal(project.recolored()[:, 200:], flat[:, 200:])
     project.set_upload(None)
     assert project.left_out() == [] and project.stack.currentWidget() is project.empty_page
@@ -398,8 +413,16 @@ def test_design_files_work_on_your_project(app, window, tmp_path):
     settle(app)
     assert project.page_spin.isVisibleTo(window) and project.page_spin.maximum() == 4 and project.left_out() == []
     first = project._layers.colors
-    project.page_spin.setValue(4)
+    project.page_spin.setValue(4)  # read in the background: the window stays responsive
+    assert project.is_busy() and project._layers.colors == first
+    wait_project(app, project)
     assert project._layers.colors != first and "Page 4" in project.file_name()
+    project.page_spin.setValue(2)
+    project.page_spin.setValue(3)  # asked twice quickly: the newest page wins
+    wait_project(app, project)
+    assert "Page 3" in project.file_name() and project._upload_page == 2
+    project.show_page(0)  # the plain method shows a page at once
+    assert "Page 1" in project.file_name()
     art = tmp_path / "logo.ai"
     art.write_bytes((tmp_path / "guide.pdf").read_bytes())
     assert project.load_upload(art) and "logo.ai" in project.file_name()

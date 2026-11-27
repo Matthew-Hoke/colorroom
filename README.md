@@ -303,6 +303,12 @@ To report a security problem, see [SECURITY.md](SECURITY.md).
 
 MIT. See [LICENSE](LICENSE).
 
+## What is new in 3.4.1
+
+- **The window no longer freezes** while a file opens, a page changes, or a box you drew is
+  worked out: the main colors are found in the background, and the box shows at once.
+  Before and After switch without recoloring again.
+
 ## What is new in 3.4
 
 - **Preview = export for Photoshop files.** Press **Show exact preview** under the picture and
