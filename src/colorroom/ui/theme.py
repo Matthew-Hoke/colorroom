@@ -233,6 +233,7 @@ def style_sheet() -> str:
     QPushButton[primary="true"]:disabled {{ background: {FADED}; border: 1px solid {FADED}; color: {WHITE}; }}
     QPushButton[link="true"] {{ background: transparent; border: 1px solid transparent; color: {ACCENT}; font-weight: 700; }}
     QPushButton[link="true"]:hover {{ background: {TINT}; }}
+    QPushButton[inline="true"] {{ padding: 0px 3px; min-height: 0px; font-size: 9pt; border-radius: 4px; }}
     QPushButton::menu-indicator {{ image: none; width: 0px; }}
     QPushButton[split="main"] {{ border-top-right-radius: 0px; border-bottom-right-radius: 0px; }}
     QPushButton[split="arrow"] {{ background: {ACCENT}; border: 1px solid {ACCENT}; border-left: 1px solid {ACCENT_DARK};

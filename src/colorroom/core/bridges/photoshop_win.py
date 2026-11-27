@@ -50,6 +50,8 @@ from .base import (
 
 PROGID = "Photoshop.Application"
 EXTENSIONS = (".psd", ".psb")
+#: The copy `PhotoshopBridge.preview` lets Photoshop try colors on, and its picture.
+TRY_SUFFIX = ".colorroom-try"
 
 # COM results that mean "busy, try later" and "it went away".
 _BUSY = {-2147418111, -2147417846}  # RPC_E_CALL_REJECTED, RPC_E_SERVERCALL_RETRYLATER
@@ -259,6 +261,7 @@ class PhotoshopBridge(Bridge):
         self.start = start  # may Colorroom start Photoshop when it is not open?
         self.answer_timeout = answer_timeout
         self._local = threading.local()
+        self._try_files: set = set()  # what `preview` left in its work folder
 
     # -- reaching Photoshop
 
@@ -515,6 +518,71 @@ class PhotoshopBridge(Bridge):
         if report_path is not None:
             report.write(report_path)
         return report
+
+    # -- the picture of the result, with nothing saved
+
+    def preview(
+        self,
+        source_path,
+        mapping: Mapping[str, str],
+        *,
+        parts: Optional[Mapping[int, Mapping[str, str]]] = None,
+        work_dir=None,
+        limit: int = 0,
+        change_hidden: bool = True,
+        change_locked: bool = False,
+    ) -> Path:
+        """A picture of what `apply` would save, drawn by Photoshop; nothing is saved.
+
+        Photoshop opens a copy kept in `work_dir` (never the original), makes the same changes
+        `apply` makes, saves the picture as a PNG (longest side at most `limit` pixels, 0 for
+        full size) and closes the copy without saving it. The copy is kept for the next
+        picture and made again when the original changed; `forget_previews` deletes it.
+        Returns the PNG's path; the caller deletes it after reading.
+        """
+        changes = normalize_mapping(mapping)
+        by_part = {str(int(identity)): {str(key): normalize_hex(str(new)) for key, new in keys.items()} for identity, keys in (parts or {}).items() if keys}
+        if not changes and not by_part:
+            raise BridgeError("No color is set to change, so there is nothing to draw.", code="no-changes")
+        source = Path(source_path).resolve()
+        if not source.is_file():
+            raise BridgeError(f"Colorroom cannot find the file {source.name}.", code="missing")
+        if source.suffix.lower() not in self.extensions:
+            raise BridgeError(f"{source.name} is not a Photoshop file.", code="type")
+        work = Path(work_dir) if work_dir is not None else Path(tempfile.gettempdir()) / "Colorroom"
+        work.mkdir(parents=True, exist_ok=True)
+        stem = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", source.stem) or "document"
+        copy = work / f"{stem}{TRY_SUFFIX}{source.suffix.lower()}"
+        picture = work / f"{stem}{TRY_SUFFIX}.png"
+        facts = source.stat()
+        if not copy.is_file() or (copy.stat().st_size, copy.stat().st_mtime_ns) != (facts.st_size, facts.st_mtime_ns):
+            shutil.copy2(source, copy)  # copy2 keeps the date, which says later that the copy is current
+        self._try_files.update({copy, picture})
+        picture.unlink(missing_ok=True)
+        job = {
+            "path": _posix(copy),
+            "map": changes,
+            "hidden": bool(change_hidden),
+            "locked": bool(change_locked),
+            "preview": _posix(picture),
+            "preview_limit": max(0, int(limit)),
+            "save": False,
+        }
+        if by_part:
+            job["parts"] = by_part
+        raw = self.run_script("photoshop_apply.jsx", job)
+        if raw.get("saved") or not picture.is_file():
+            raise BridgeError("Photoshop could not draw the picture of the result.", code="preview")
+        return picture
+
+    def forget_previews(self) -> None:
+        """Delete the copies and pictures `preview` left in its work folder."""
+        for path in list(self._try_files):
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                continue  # still open in Photoshop: the next call tries again
+            self._try_files.discard(path)
 
     @staticmethod
     def _explain(report: ApplyReport, before: Manifest, raw: dict) -> None:

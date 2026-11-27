@@ -114,9 +114,18 @@ def suggested_target(source_path) -> Path:
     return target
 
 
-def accuracy_line(source_format: str, app_found: bool) -> str:
-    """The footer line about how far the preview can be trusted."""
+def accuracy_line(source_format: str, app_found: bool, exact: str = "") -> str:
+    """The footer line about how far the preview can be trusted.
+
+    `exact` says where the program's own picture of the result is (launch plan P1): "shown"
+    when it is the picture on show, "drawing" while the program makes it, "" otherwise.
+    """
     if app_found and source_format in APP_NAMES:
+        program = APP_NAMES[source_format]
+        if exact == "shown":
+            return f"Drawn by {program}: the exported file matches this preview."
+        if exact == "drawing":
+            return f"{program} is drawing the exact preview…"
         return "The preview is close. The exported file is exact."
     return "The exported file matches this preview."
 

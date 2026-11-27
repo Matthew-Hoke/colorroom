@@ -53,6 +53,10 @@ def test_accuracy_line_and_formats():
     assert rules.accuracy_line("psd", False) == "The exported file matches this preview."
     assert rules.accuracy_line("png", True) == "The exported file matches this preview."
     assert rules.accuracy_line("psd", True) == "The preview is close. The exported file is exact."
+    # Preview = export (P1): the program's own picture of the result
+    assert rules.accuracy_line("psd", True, "drawing") == "Photoshop is drawing the exact preview…"
+    assert rules.accuracy_line("psd", True, "shown") == "Drawn by Photoshop: the exported file matches this preview."
+    assert rules.accuracy_line("png", False, "shown") == "The exported file matches this preview."
     assert rules.export_formats("psd")[0] == "psd" and rules.export_formats("ai")[0] == "pdf"
     assert rules.export_formats("indd")[0] == "png"
     assert rules.source_format("C:/x/Poster.PSD") == "psd" and rules.source_format("a.indd") == "indd"

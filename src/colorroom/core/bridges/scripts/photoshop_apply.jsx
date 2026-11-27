@@ -12,7 +12,10 @@
 //            hidden: true   (change hidden layers too),
 //            locked: false  (unlock, change and lock again layers locked in Photoshop),
 //            parts: { "<layer id>": { "<part key>": "#NEWHEX" } }   (optional, tone first:
-//                   the new color of every part that changes; other parts the read found stay) }
+//                   the new color of every part that changes; other parts the read found stay),
+//            preview: "C:/.../name.colorroom-try.png"  (optional: also save a picture of the result),
+//            preview_limit: 1100  (optional: the picture's longest side, in pixels),
+//            save: false  (optional: try the colors for the picture and save nothing) }
 // Returns { before, changes, skipped, errors, saved }.
 
 CR.applyLayer = function (layer, job) {
@@ -212,9 +215,14 @@ CR.run(function (args) {
             changes: [], skipped: [], errors: []
         };
         doc.suspendHistory("Colorroom colors", "CR.applyAll()");
-        doc.save();
+        if (args.preview) {  // the picture of the result, as Photoshop draws it
+            CR.savePreview(doc, args.preview, args.preview_limit || 0);
+        }
+        if (args.save !== false) {  // save: false tries the colors and saves nothing
+            doc.save();
+        }
     } finally {
         doc.close(SaveOptions.DONOTSAVECHANGES);
     }
-    return { before: before, changes: CR.job.changes, skipped: CR.job.skipped, errors: CR.job.errors, saved: true };
+    return { before: before, changes: CR.job.changes, skipped: CR.job.skipped, errors: CR.job.errors, saved: args.save !== false };
 });

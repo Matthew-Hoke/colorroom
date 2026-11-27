@@ -30,6 +30,7 @@ import dataclasses
 import os
 import re
 import tempfile
+import threading
 from pathlib import Path
 from typing import Callable, Optional
 
@@ -44,6 +45,7 @@ Cancelled = Optional[Callable[[], bool]]
 
 PROGRAMS = {"psd": "Photoshop", "psb": "Photoshop", "ai": "Illustrator", "indd": "InDesign", "idml": "InDesign"}
 PREVIEW_PPI = 150.0  # InDesign page pictures: plenty for the preview, quick to make
+EXACT_PREVIEW_LIMIT = 1100  # longest side of the picture Photoshop draws of the result (the preview's own size)
 #: Layer kinds a Photoshop export leaves exactly as they are: pictures, and the adjustment layers
 #: that change pictures (Gradient Map, Hue/Saturation, Photo Filter...). Their colors are Photoshop's
 #: business; shapes, fill layers, effects and text are Colorroom's.
@@ -219,6 +221,7 @@ class ProgramLink:
         self._factory = factory
         self._bridge = None
         self.work_dir = Path(work_dir) if work_dir else Path(tempfile.gettempdir()) / "Colorroom"
+        self._lock = threading.Lock()  # one conversation with the program at a time
 
     def bridge(self):
         if self._bridge is None:
@@ -238,12 +241,13 @@ class ProgramLink:
 
         tell = progress or (lambda fraction, text: None)
         name = Path(request.source_path).name
-        tell(0.05, f"Asking {self.program} for the exact colors in {name}…")
-        self.work_dir.mkdir(parents=True, exist_ok=True)
-        manifest = self.bridge().read(request.source_path, work_dir=self.work_dir, preview=False)
-        if cancelled is not None and cancelled():
-            raise AnalysisCancelled()
-        report = self._write(request, manifest, name, tell)
+        with self._lock:
+            tell(0.05, f"Asking {self.program} for the exact colors in {name}…")
+            self.work_dir.mkdir(parents=True, exist_ok=True)
+            manifest = self.bridge().read(request.source_path, work_dir=self.work_dir, preview=False)
+            if cancelled is not None and cancelled():
+                raise AnalysisCancelled()
+            report = self._write(request, manifest, name, tell)
         tell(1.0, "Done")
         return report
 
@@ -275,6 +279,59 @@ class _PhotoshopLink(ProgramLink):
         report = self.bridge().apply(request.source_path, plan.mapping, option=option, parts=plan.parts)
         report.notes.extend(plan.notes)
         return report
+
+    # -- preview = export (launch plan P1): the picture of the result, drawn by Photoshop
+
+    _read_key: tuple = ()
+    _read_manifest = None
+
+    def _exact_colors(self, source_path):
+        """The file's exact colors, read once and kept until the file changes."""
+        source = Path(source_path).resolve()
+        facts = source.stat()
+        key = (str(source), facts.st_size, facts.st_mtime_ns)
+        if self._read_key != key or self._read_manifest is None:
+            self.work_dir.mkdir(parents=True, exist_ok=True)
+            self._read_manifest = self.bridge().read(source, work_dir=self.work_dir, preview=False)
+            self._read_key = key
+        return self._read_manifest
+
+    def exact_preview(self, request, progress: Progress = None, cancelled: Cancelled = None) -> Optional[np.ndarray]:
+        """What an export of `request` would look like, as an RGBA picture drawn by Photoshop,
+        or None when the export would change nothing (the picture is then the original).
+
+        Photoshop makes the export's own changes (`tone_plan`) on a temporary copy, saves a
+        picture of it and closes the copy without saving: nothing is written beside the
+        original. `forget_previews` deletes the temporary copy.
+        """
+        from PIL import Image
+
+        from .index import AnalysisCancelled
+
+        with self._lock:
+            if cancelled is not None and cancelled():
+                raise AnalysisCancelled()
+            manifest = self._exact_colors(request.source_path)
+            plan = tone_plan(manifest, request.recipe, getattr(request, "palette", None))
+            if plan.empty:
+                return None
+            if cancelled is not None and cancelled():
+                raise AnalysisCancelled()
+            picture = self.bridge().preview(request.source_path, plan.mapping, parts=plan.parts, work_dir=self.work_dir, limit=EXACT_PREVIEW_LIMIT)
+            try:
+                with Image.open(picture) as image:
+                    return np.asarray(image.convert("RGBA")).copy()
+            finally:
+                picture.unlink(missing_ok=True)
+
+    def forget_previews(self) -> None:
+        """Delete the temporary copy `exact_preview` let Photoshop work on."""
+        self._read_key, self._read_manifest = (), None
+        if self._bridge is not None and self._lock.acquire(timeout=1.0):
+            try:
+                self._bridge.forget_previews()
+            finally:
+                self._lock.release()
 
 
 class _InDesignLink(ProgramLink):

@@ -758,8 +758,8 @@ CR.open = function (path) {
 
 // A flattened picture of what the document shows, as PNG. Works on a merged duplicate,
 // never on the document itself.
-CR.savePreview = function (doc, path) {
-    var copy, options;
+CR.savePreview = function (doc, path, limit) {
+    var copy, options, width, height, longest;
     app.activeDocument = doc;
     copy = doc.duplicate("Colorroom preview", true);
     try {
@@ -771,6 +771,18 @@ CR.savePreview = function (doc, path) {
         }
         if (copy.bitsPerChannel !== BitsPerChannelType.EIGHT) {
             copy.bitsPerChannel = BitsPerChannelType.EIGHT;
+        }
+        if (limit) {  // a smaller picture is much quicker to save and to read
+            width = copy.width.as("px");
+            height = copy.height.as("px");
+            longest = Math.max(width, height);
+            if (longest > limit) {
+                copy.resizeImage(
+                    new UnitValue(Math.max(1, Math.round(width * limit / longest)), "px"),
+                    new UnitValue(Math.max(1, Math.round(height * limit / longest)), "px"),
+                    null, ResampleMethod.BICUBIC
+                );
+            }
         }
         options = new PNGSaveOptions();
         options.interlaced = false;

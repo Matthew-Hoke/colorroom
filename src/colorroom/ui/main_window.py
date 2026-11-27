@@ -545,9 +545,11 @@ class MainWindow(QMainWindow):
             self.project.set_app_links(None)  # Colorroom still writes files itself
             return
         self.project.confirm_app = self._confirm_design_program
+        self.project.confirm_preview = lambda program, name: self._confirm_design_program(program, name, preview=True)
 
-    def _confirm_design_program(self, program: str, name: str) -> bool:
-        """Ask once per program before Colorroom starts and controls it."""
+    def _confirm_design_program(self, program: str, name: str, preview: bool = False) -> bool:
+        """Ask once per program before Colorroom starts and controls it: for an export, or
+        (`preview`) for the exact previews the program draws."""
         key = f"apps/{program.lower()}_allowed"
         if self.settings is not None and str(self.settings.value(key, "")) == "true":
             return True
@@ -556,17 +558,24 @@ class MainWindow(QMainWindow):
         stem = Path(name).stem
         suffix = ".indd" if program == "InDesign" else Path(name).suffix
         box = QMessageBox(self)
-        box.setWindowTitle(f"Export to {program}")
+        box.setWindowTitle(f"Exact preview from {program}" if preview else f"Export to {program}")
         box.setIcon(QMessageBox.Icon.Question)
-        box.setText(
-            f"Colorroom will open {program}, change the colors in a copy of {name}, check every color, "
-            f"and save {stem} - Colorroom A{suffix} next to it.\n\nYour original is not changed. "
-            f"Please don't use {program} until it is done."
-        )
+        if preview:
+            box.setText(
+                f"Colorroom will open {program}, try your colors on a temporary copy of {name} and bring back "
+                f"the picture, again after every change you make.\n\nNothing is saved and your original is not "
+                f"opened. {program} is busy for a few seconds each time."
+            )
+        else:
+            box.setText(
+                f"Colorroom will open {program}, change the colors in a copy of {name}, check every color, "
+                f"and save {stem} - Colorroom A{suffix} next to it.\n\nYour original is not changed. "
+                f"Please don't use {program} until it is done."
+            )
         remember = QCheckBox("Don't ask again")
         box.setCheckBox(remember)
         box.setStandardButtons(QMessageBox.StandardButton.Cancel | QMessageBox.StandardButton.Ok)
-        box.button(QMessageBox.StandardButton.Ok).setText("Export")
+        box.button(QMessageBox.StandardButton.Ok).setText("Show preview" if preview else "Export")
         if box.exec() != QMessageBox.StandardButton.Ok:
             return False
         if remember.isChecked() and self.settings is not None:

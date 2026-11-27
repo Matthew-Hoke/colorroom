@@ -314,6 +314,86 @@ def test_app_links_take_over_the_export_button(app, window, tmp_path, monkeypatc
     assert project.export_button.text() == "Export as PSD…"
 
 
+def test_photoshop_draws_the_exact_preview_when_asked(app, window, tmp_path, monkeypatch):
+    """Preview = export (launch plan P1): asked once, then after every change, one at a time."""
+    project = window.project
+    monkeypatch.setattr(documents.PsdDocument, "picture_mask", lambda self, page, shape: None)
+    drawn, asked, events = [], [], []
+    green = (10, 200, 30, 255)
+
+    class FakePhotoshop:
+        fail = False
+
+        def available(self):
+            return True
+
+        def export(self, request, progress, cancelled):
+            return file_export.ExportReport(str(request.target), "psd", "layers", changed=["Block"])
+
+        def exact_preview(self, request, progress, cancelled):
+            if self.fail:
+                raise ImageError("Photoshop has a dialog box open. Close it and try again.")
+            drawn.append(request)
+            picture = np.zeros((20, 30, 4), dtype=np.uint8)
+            picture[...] = green
+            return picture
+
+        def forget_previews(self):
+            events.append("forgot")
+
+    link = FakePhotoshop()
+    project.set_app_links({"psd": link})
+    assert project.load_upload(poster_psd(tmp_path / "poster.psd"))
+    settle(app, 0.7)
+    assert project.exact_possible() and project.exact_button.isVisibleTo(window)
+    assert not drawn and not project.is_drawing()  # Photoshop is asked nothing until the person asks
+    project.confirm_preview = lambda program, name: asked.append((program, name)) and False
+    project.exact_button.click()
+    settle(app)
+    assert asked == [("Photoshop", "poster.psd")] and not drawn and not project.is_drawing()  # the person said no
+    project.confirm_preview = lambda program, name: bool(asked.append((program, name)) or True)
+    project.exact_button.click()
+    wait_for(app, lambda: not project.is_drawing())
+    assert len(asked) == 2 and len(drawn) == 1 and project.exact_showing()
+    assert tuple(project.shown_pixels()[0, 0]) == green and project.preview_image().pixelColor(0, 0).green() == 200
+    assert project.accuracy_label.text() == "Drawn by Photoshop: the exported file matches this preview."
+    assert not project.exact_button.isVisibleTo(window)
+    assert drawn[0].source_path == str(tmp_path / "poster.psd") and drawn[0].mapping == project.export_request().mapping
+    project.set_before(True)
+    assert project.exact_showing()  # Before shows the original; the picture of the result is kept
+    project.set_before(False)
+    # A change: Colorroom's own picture at once, Photoshop's a moment later, and nobody is asked again.
+    project.set_job(0, "")
+    assert not project.exact_showing() and project.is_drawing() and tuple(project.shown_pixels()[0, 0]) != green
+    wait_for(app, lambda: not project.is_drawing())
+    assert project.exact_showing() and len(drawn) == 2 and len(asked) == 2
+    assert drawn[1].recipe.targets[0] is None
+    # Greyscale is drawn by Photoshop too.
+    project.set_greyscale(True)
+    wait_for(app, lambda: not project.is_drawing())
+    assert project.exact_showing() and drawn[2].recipe.greyscale and drawn[2].option == "Grey"
+    project.set_before(False)
+    wait_for(app, lambda: not project.is_drawing())
+    # When Photoshop cannot draw it: said once, not asked in a loop, and the button comes back.
+    link.fail = True
+    project.set_job(1, "")
+    wait_for(app, lambda: not project.is_drawing())
+    settle(app, 0.7)
+    assert not project.exact_showing() and not project.is_drawing() and project.exact_button.isVisibleTo(window)
+    assert window.status_label.property("error") and "dialog box open" in window.status_label.text()
+    assert project.accuracy_label.text() == "The preview is close. The exported file is exact."
+    link.fail = False
+    project.exact_button.click()
+    wait_for(app, lambda: not project.is_drawing())
+    assert project.exact_showing() and len(asked) == 2
+    # Other files: no button; closing the file tidies up.
+    assert project.load_upload(stripes_png(tmp_path / "stripes.png"))
+    settle(app, 0.7)
+    assert not project.exact_possible() and not project.exact_button.isVisibleTo(window) and not project.is_drawing()
+    project.close_document()
+    assert "forgot" in events
+
+
 def test_indesign_files_get_a_plain_answer(app, window, tmp_path):
     project = window.project
     indd = tmp_path / "brochure.indd"

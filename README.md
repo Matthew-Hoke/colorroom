@@ -17,7 +17,7 @@ internet.
 
 ![Colorroom FABLE showing an image, its palette and the shade inspector](docs/screenshots/03-inspect-swatch.png)
 
-**Status:** version 3.3, for Windows. macOS support is planned. What works, the known limits
+**Status:** version 3.4, for Windows. macOS support is planned. What works, the known limits
 and what comes next are in [ROADMAP.md](ROADMAP.md). The original browser version,
 Colorroom 1.7, is still here: download [`legacy/index.html`](legacy/index.html) and open it in
 a browser.
@@ -69,6 +69,10 @@ ready for real work. **Library** keeps the palettes you want to come back to, in
   it says how many more you need and offers three sets of extra colors made from your palette
   (in-between tones, lighter and darker, matched to your file). **Add** tries the palette with
   them; nothing is added without you.
+- **Show exact preview** (Photoshop files, with Photoshop installed): Photoshop tries your colors
+  on a temporary copy and sends back the picture, so the preview is what the export will be.
+  Nothing is saved. Once you have asked, it follows every change you make; Colorroom's own quick
+  picture shows for the few seconds Photoshop needs.
 - **Before / After / Greyscale** (or the `\` key for Before and After) compares with the
   original without losing your choices. Greyscale shows your design in gray, each color at its
   own lightness, with photos left out; **Export greyscale copy…** saves that as a file to test
@@ -298,6 +302,13 @@ To report a security problem, see [SECURITY.md](SECURITY.md).
 ## License
 
 MIT. See [LICENSE](LICENSE).
+
+## What is new in 3.4
+
+- **Preview = export for Photoshop files.** Press **Show exact preview** under the picture and
+  Photoshop draws the result itself, on a temporary copy that is never saved. The picture is
+  pixel for pixel what the exported file looks like, also in the Greyscale view, and it is
+  drawn again after every change.
 
 ## What is new in 3.3
 

@@ -510,6 +510,46 @@ def test_apply_tone_first_sends_parts_and_leaves_pictures_to_photoshop(monkeypat
     assert not hasattr(report, "toned")
 
 
+def test_preview_tries_the_colors_on_a_temporary_copy_and_saves_nothing(monkeypatch, tmp_path):
+    """Preview = export (launch plan P1): Photoshop makes the export's changes on a copy in the
+    work folder, saves only a picture, and nothing appears beside the original."""
+    source = tmp_path / "Poster.psd"
+    source.write_bytes(b"8BPS original bytes")
+    work = tmp_path / "work"
+    calls = []
+
+    def fake(script, args=None, *, start=None):
+        assert Path(script).name == "photoshop_apply.jsx"
+        calls.append(dict(args))
+        opened = Path(fs_name(args["path"]))
+        assert opened.is_file() and opened.parent == work and opened.read_bytes() == source.read_bytes()
+        if args.get("save") is False and not args.get("no_picture"):
+            Image.new("RGB", (4, 2), "#E76F51").save(fs_name(args["preview"]))
+        return {"ok": True, "before": ANSWER, "changes": [], "skipped": [], "errors": [], "saved": args.get("save") is not False}
+
+    bridge = _fake_bridge(monkeypatch, fake)
+    picture = bridge.preview(source, MAPPING, parts={7: {"adj/0/solidColorLayer/color": "#e76f51"}}, work_dir=work, limit=1100)
+    assert picture.parent == work and Image.open(picture).size == (4, 2)
+    sent = calls[0]
+    assert sent["save"] is False and sent["preview_limit"] == 1100 and sent["parts"] == {"7": {"adj/0/solidColorLayer/color": "#E76F51"}}
+    assert sorted(item.name for item in tmp_path.iterdir()) == ["Poster.psd", "work"]  # nothing beside the original
+    assert source.read_bytes() == b"8BPS original bytes"
+    copy_file = work / "Poster.colorroom-try.psd"
+    made = copy_file.stat().st_ctime_ns
+    bridge.preview(source, MAPPING, work_dir=work)  # the same copy serves the next picture
+    assert copy_file.stat().st_ctime_ns == made and len(calls) == 2
+    source.write_bytes(b"8BPS the person saved it again")
+    bridge.preview(source, MAPPING, work_dir=work)  # the original changed: a fresh copy
+    assert copy_file.read_bytes() == source.read_bytes()
+    with pytest.raises(BridgeError, match="nothing to draw"):
+        bridge.preview(source, {}, work_dir=work)
+    monkeypatch.setattr(bridge, "run_script", lambda script, args=None, *, start=None: fake(script, {**args, "no_picture": True}))
+    with pytest.raises(BridgeError, match="could not draw"):
+        bridge.preview(source, MAPPING, work_dir=work)
+    bridge.forget_previews()
+    assert list(work.iterdir()) == []
+
+
 def test_apply_with_nothing_at_all_refuses(monkeypatch, tmp_path):
     source = tmp_path / "Poster.psd"
     source.write_bytes(b"8BPS original bytes")
@@ -797,3 +837,29 @@ def test_a_script_planted_in_the_current_folder_is_never_used(tmp_path, monkeypa
     (tmp_path / "photoshop_read.jsx").write_text("PLANTED();", encoding="utf-8")
     monkeypatch.chdir(tmp_path)
     assert "PLANTED" not in compose_script("photoshop_read.jsx")
+
+
+@pytest.mark.photoshop
+def test_live_preview_is_the_export_and_saves_nothing(live):
+    """Preview = export (launch plan P1): the picture Photoshop draws of the result is, pixel for
+    pixel, the picture of the file an export saves; and drawing it saves nothing."""
+    from colorroom.core import app_links
+    from colorroom.core.file_export import Recipe
+
+    bridge, document, work = live
+    original = file_hash(document)
+    beside = sorted(item.name for item in LIVE.iterdir())
+    plan = app_links.tone_plan(bridge.read(document, work_dir=work), Recipe(*TONE_RECIPE_COLORS))
+    picture = bridge.preview(document, plan.mapping, parts=plan.parts, work_dir=work)
+    drawn = np.asarray(Image.open(picture).convert("RGB")).copy()
+    assert sorted(item.name for item in LIVE.iterdir()) == beside and file_hash(document) == original
+    small = bridge.preview(document, plan.mapping, parts=plan.parts, work_dir=work, limit=200)
+    assert Image.open(small).size == (200, 150)
+    save_as = LIVE / "ps-bridge-test - Colorroom P.psd"
+    report = bridge.apply(document, plan.mapping, save_as, parts=plan.parts)
+    assert report.ok, report.summary()
+    saved = bridge.read(save_as, work_dir=work)
+    assert np.array_equal(drawn, np.asarray(Image.open(saved.preview).convert("RGB")))
+    assert not np.array_equal(drawn, np.asarray(Image.open(bridge.read(document, work_dir=work).preview).convert("RGB")))  # and it is not the original
+    bridge.forget_previews()
+    assert not list(work.glob("*colorroom-try*"))

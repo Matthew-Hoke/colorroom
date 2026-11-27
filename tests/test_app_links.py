@@ -184,6 +184,47 @@ def test_the_photoshop_link_sends_the_tone_plan(tmp_path):
     assert any(f"changing {plan.count} colors" in step for step in steps)
 
 
+def test_the_photoshop_link_draws_the_exact_preview(tmp_path):
+    """Preview = export (launch plan P1): the picture comes from the export's own plan."""
+
+    class DrawingBridge(RecordedBridge):
+        reads = 0
+        forgot = False
+
+        def read(self, path, *, work_dir=None, preview=True, leave_open=False):
+            self.reads += 1
+            return _recorded_manifest()
+
+        def preview(self, source_path, mapping, *, parts=None, work_dir=None, limit=0):
+            self.drawn = (dict(mapping), parts, limit)
+            picture = Path(work_dir) / "result.png"
+            Image.new("RGB", (6, 4), "#E76F51").save(picture)
+            return picture
+
+        def forget_previews(self):
+            self.forgot = True
+
+    bridge = DrawingBridge([])
+    links = app_links.program_links(start=False)
+    link = links["psd"]
+    link._factory, link.work_dir = (lambda: bridge), tmp_path
+    source = tmp_path / "poster.psd"
+    source.write_bytes(b"8BPS")
+    picture = link.exact_preview(request_for(source, TONE_RECIPE))
+    plan = app_links.tone_plan(_recorded_manifest(), TONE_RECIPE)
+    assert picture.shape == (4, 6, 4) and tuple(picture[0, 0]) == (231, 111, 81, 255)
+    assert bridge.drawn == (plan.mapping, plan.parts, app_links.EXACT_PREVIEW_LIMIT)
+    assert not (tmp_path / "result.png").exists() and bridge.applied == []  # the picture is read and gone; nothing exported
+    link.exact_preview(request_for(source, TONE_RECIPE))
+    assert bridge.reads == 1  # the exact colors are read once per file
+    assert link.exact_preview(request_for(source, Recipe(list(TONE_RECIPE.colors), [None] * 4))) is None  # nothing changes
+    link.forget_previews()
+    assert bridge.forgot
+    link.exact_preview(request_for(source, TONE_RECIPE))
+    assert bridge.reads == 2
+    assert not hasattr(links["ai"], "exact_preview") and not hasattr(links["indd"], "exact_preview")
+
+
 def test_tone_plan_explains_flat_palettes_left_out_colors_and_profiles():
     manifest = _recorded_manifest()
     base = app_links.tone_plan(manifest, TONE_RECIPE).notes

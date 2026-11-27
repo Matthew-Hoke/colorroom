@@ -27,10 +27,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Mapping, Optional
+from typing import Any, Callable, Mapping, Optional
 
 import numpy as np
-from PySide6.QtCore import QPointF, QRectF, QSize, Qt, QThreadPool, QUrl, Signal
+from PySide6.QtCore import QPointF, QRectF, QSize, Qt, QThreadPool, QTimer, QUrl, Signal
 from PySide6.QtGui import QColor, QDesktopServices, QFontMetrics, QGuiApplication, QImage, QKeySequence, QPainter, QPainterPath, QPen, QShortcut
 from PySide6.QtWidgets import (
     QButtonGroup,
@@ -59,6 +59,7 @@ from ..core.exporters import save_palette
 from ..core.index import ImageError
 from ..core.loader import load_image
 from ..core.sample import SAMPLE_NAME, sample_image
+from ..logs import LOG
 from . import theme
 from .image_view import qimage_to_rgba
 from .studio import RoleChooser, strip_icon
@@ -66,6 +67,7 @@ from .color_picker import ClickBlock, CopyHex, SwatchCombo
 from .tasks import Task
 from .widgets import Chip, ColorBlock, FlowArea, field_label, heading, refresh_style, small_label
 
+EXACT_PAUSE = 500  # milliseconds without a change before the design program is asked for its picture
 KEEP = "Keep"
 SHADING = "Shading"  # the role menu's word for designer.BLEND
 BY_TONE = "By tone"  # the role menu's word for palette_fit.TONE
@@ -342,6 +344,19 @@ class ProjectPage(QWidget):
         # Asked before a design program is started and controlled: confirm_app(program, file name)
         # returns True to go ahead. None (tests) asks nothing.
         self.confirm_app = None
+        # Preview = export (launch plan P1): the design program draws the picture of the result.
+        # Asked before the first one: confirm_preview(program, file name); None (tests) asks nothing.
+        self.confirm_preview: Optional[Callable[[str, str], bool]] = None
+        self._preview_tasks: dict[int, Task] = {}
+        self._exact_on = False  # the person asked for exact previews; stays on while the window is open
+        self._exact_image: Optional[np.ndarray] = None  # the program's picture...
+        self._exact_key: tuple = ()  # ...and the choices it shows (`_exact_wanted`)
+        self._exact_running: tuple = ()  # the choices of the picture being drawn
+        self._exact_failed: tuple = ()  # the choices the program could not draw (not asked again)
+        self._exact_timer = QTimer(self)
+        self._exact_timer.setSingleShot(True)
+        self._exact_timer.setInterval(EXACT_PAUSE)
+        self._exact_timer.timeout.connect(self._exact_due)
         self.last_report: Any = None
         self.last_dir = ""
         self._syncing = False
@@ -594,8 +609,22 @@ class ProjectPage(QWidget):
         self.contrast_label = QLabel()
         self.contrast_label.setProperty("strong", True)
         self.accuracy_label = small_label(wrap=False)
+        self.exact_button = QPushButton("Show exact preview")
+        self.exact_button.setProperty("link", True)
+        self.exact_button.setProperty("inline", True)  # as tall as the line of text it sits in
+        self.exact_button.setToolTip(
+            "Photoshop tries your colors on a temporary copy and sends back the picture, so the preview is "
+            "what the export will be. Nothing is saved. After that it follows every change you make."
+        )
+        self.exact_button.setAccessibleName("Show exact preview, drawn by Photoshop")
+        self.exact_button.hide()
+        accuracy_row = QHBoxLayout()
+        accuracy_row.setSpacing(10)
+        accuracy_row.addWidget(self.accuracy_label)
+        accuracy_row.addWidget(self.exact_button)
+        accuracy_row.addStretch(1)
         lines.addWidget(self.contrast_label)
-        lines.addWidget(self.accuracy_label)
+        lines.addLayout(accuracy_row)
         footer_box.addLayout(lines, 1)
         split = QHBoxLayout()
         split.setSpacing(0)
@@ -632,6 +661,7 @@ class ProjectPage(QWidget):
         self.roles_toggle.toggled.connect(self._toggle_roles)
         self.small_toggle.clicked.connect(self._toggle_small)
         self.export_button.clicked.connect(self.export_primary)
+        self.exact_button.clicked.connect(self.show_exact)
 
     def _build_report_card(self) -> None:
         self.report_card = QFrame()
@@ -807,6 +837,7 @@ class ProjectPage(QWidget):
         self._jobs = []
         self._before = False
         self._grey = False
+        self._exact_image, self._exact_key, self._exact_failed = None, (), ()
         self._facts = facts
         self._extended = []
         self.hide_report()
@@ -885,6 +916,13 @@ class ProjectPage(QWidget):
         if self._document is not None:
             self._document.close()
         self._document = None
+        for link in {id(link): link for link in self._links.values()}.values():
+            forget = getattr(link, "forget_previews", None)
+            if callable(forget):
+                try:
+                    forget()  # the temporary copy the program drew exact previews on
+                except Exception:  # noqa: BLE001 - tidying up must never stop a file from closing
+                    LOG.warning("The temporary preview copy could not be deleted", exc_info=True)
 
     def show_page(self, page: int) -> None:
         """Work on another page or artboard of the open document."""
@@ -1356,7 +1394,7 @@ class ProjectPage(QWidget):
         self.before_button.setChecked(self._before and not self._grey)
         self.after_button.setChecked(not self._before and not self._grey)
         self.grey_button.setChecked(self._grey)
-        self.canvas.set_picture(self._before_image if self._before and not self._grey else _qimage(self.recolored()))
+        self.canvas.set_picture(self._before_image if self._before and not self._grey else _qimage(self.shown_pixels()))
         self._show_swatches()
         self._show_needs()
         self._show_results(roles)
@@ -1373,7 +1411,11 @@ class ProjectPage(QWidget):
             button.setChecked(mode == self._photo_mode)
         self.contrast_label.setText(rules.contrast_line(roles.text, roles.background) if roles is not None else "Choose a palette to see the contrast.")
         source, app = self.source_format(), self.app_found()
-        self.accuracy_label.setText(rules.accuracy_line(source, app))
+        state = self.exact_state()
+        self.accuracy_label.setText(rules.accuracy_line(source, app, state))
+        self.exact_button.setVisible(self.exact_possible() and not state and (not self._exact_on or self._exact_failed == self._exact_wanted()))
+        if self._exact_on and self.exact_possible() and not self.exact_showing() and self._exact_failed != self._exact_wanted():
+            self._exact_timer.start()  # asked once the choices have stopped changing
         self.export_button.setText(rules.export_label(source, app))
         self.export_button.setToolTip(self._export_tip(source, app))
         self.export_button.setEnabled(not busy and (app or source != "indd"))
@@ -1518,9 +1560,105 @@ class ProjectPage(QWidget):
     # ----------------------------------------------------------------------------------
 
     def preview_image(self) -> QImage:
-        """The recolored picture at the size it is worked on."""
-        pixels = self.recolored()
+        """The recolored picture at the size it is worked on (the program's own when it is on show)."""
+        pixels = self.shown_pixels()
         return _qimage(pixels) if pixels is not None else QImage()
+
+    # ----------------------------------------------------------------------------------
+    # Preview = export (launch plan P1): the design program draws the picture of the result
+    # ----------------------------------------------------------------------------------
+
+    def exact_possible(self) -> bool:
+        """True when the program that writes the export can also draw its picture: a Photoshop
+        file of one page, with Photoshop on this computer."""
+        link = self.app_link()
+        return (
+            link is not None
+            and callable(getattr(link, "exact_preview", None))
+            and self._layers is not None
+            and bool(self._upload_path)
+            and self.source_format() in ("psd", "psb")
+            and (self._document is None or self._document.page_count == 1)
+        )
+
+    def _exact_wanted(self) -> tuple:
+        """The choices a picture of the result depends on."""
+        if self._layers is None:
+            return ()
+        return (self._upload_path, self._upload_page, tuple(self._layers.colors), tuple(self.targets()), self._grey)
+
+    def exact_showing(self) -> bool:
+        """True when the program's picture of today's choices is ready."""
+        return bool(self._exact_key) and self._exact_image is not None and self.exact_possible() and self._exact_key == self._exact_wanted()
+
+    def exact_state(self) -> str:
+        """Where the program's picture is: "shown", "drawing" or "" (see `core.project.accuracy_line`)."""
+        if self.exact_showing():
+            return "shown"
+        return "drawing" if self._preview_tasks and self.exact_possible() else ""
+
+    def is_drawing(self) -> bool:
+        """True while the program draws a picture, or is about to."""
+        return bool(self._preview_tasks) or self._exact_timer.isActive()
+
+    def shown_pixels(self) -> Optional[np.ndarray]:
+        """The After picture: the program's own when it has drawn today's choices, else Colorroom's."""
+        return self._exact_image if self.exact_showing() else self.recolored()
+
+    def show_exact(self) -> None:
+        """Ask the design program for the picture of the result, from now on after every change."""
+        if not self.exact_possible():
+            return
+        program = rules.APP_NAMES.get(self.source_format(), "The program")
+        if not self._exact_on and self.confirm_preview is not None and not self.confirm_preview(program, Path(self._upload_path).name):
+            return
+        self._exact_on = True
+        self._exact_failed = ()
+        self._exact_due()
+        self._show()
+
+    def _exact_due(self) -> None:
+        self._exact_timer.stop()
+        wanted = self._exact_wanted()
+        if not self._exact_on or not self.exact_possible() or self.exact_showing() or self._exact_failed == wanted:
+            return
+        if self._preview_tasks:
+            return  # one at a time: `_exact_finished` asks again when the choices moved on
+        link, request = self.app_link(), self.export_request(self._grey)
+        if request is None:
+            return
+
+        def work(progress, cancelled):
+            return link.exact_preview(request, progress, cancelled)
+
+        self._task_id += 1
+        task = Task(self._task_id, work)
+        task.signals.finished.connect(self._exact_finished)
+        task.signals.failed.connect(self._exact_stopped)
+        self._preview_tasks[task.task_id] = task
+        self._exact_running = wanted
+        QThreadPool.globalInstance().start(task)
+
+    def _exact_finished(self, task_id: int, picture) -> None:
+        if self._preview_tasks.pop(task_id, None) is None:
+            return
+        if self._exact_running and self._exact_running[:3] == self._exact_wanted()[:3]:  # still the same file and colors
+            # None: the export would change nothing, so its picture is the file as it is.
+            self._exact_image = picture if picture is not None else self._source
+            self._exact_key = self._exact_running
+        self._exact_running = ()
+        self._show()  # asks again when the choices moved on meanwhile
+
+    def _exact_stopped(self, task_id: int, error) -> None:
+        if self._preview_tasks.pop(task_id, None) is None:
+            return
+        failed, self._exact_running = self._exact_running, ()
+        if error is not None:
+            self._exact_failed = failed
+            known = type(error).__name__.endswith(("BridgeError", "NotAvailable", "AppBusy"))
+            program = rules.APP_NAMES.get(self.source_format(), "The program")
+            self.status.emit(str(error) if known else f"{program} could not draw the exact preview: {error}", True)
+        self._show()
 
     def copy_preview(self) -> None:
         if self._layers is not None:
@@ -1816,5 +1954,6 @@ class ProjectPage(QWidget):
         return bool(self._export_tasks or self._open_tasks)
 
     def cancel_work(self) -> None:
-        for task in (*self._export_tasks.values(), *self._open_tasks.values()):
+        self._exact_timer.stop()
+        for task in (*self._export_tasks.values(), *self._open_tasks.values(), *self._preview_tasks.values()):
             task.cancel()
