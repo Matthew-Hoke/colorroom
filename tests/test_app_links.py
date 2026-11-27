@@ -138,6 +138,51 @@ def test_the_illustrator_link_lets_gradients_go_tone_first(tmp_path):
     assert len(bridge.applied) == 1
 
 
+def test_the_illustrator_link_draws_the_exact_preview_of_the_artboard_on_show(tmp_path):
+    """Preview = export (launch plan P1) for Illustrator: the export's own mapping and gradient
+    rule, on the artboard the person is looking at."""
+
+    class DrawingBridge(FakeBridge):
+        reads = 0
+
+        def read(self, path, *, work_dir=None, preview=True, leave_open=False):
+            self.reads += 1
+            parts = [("fill/gradient/0", "gradient", "#0EA5E9"), ("fill/gradient/1", "gradient", "#8B5CF6"), ("stroke", "stroke", "#000000")]
+            layer = ManifestLayer(
+                1, "Sky", "Sky", "shape", True, False, None, [(where, color) for _, where, color in parts],
+                parts=[ColorPart(key, where, color, "") for key, where, color in parts],
+            )
+            return Manifest(Path(str(path)), "Illustrator", "30", os.path.basename(str(path)), "RGB", 10, 10, None, [layer], [])
+
+        def preview(self, source_path, mapping, *, gradient_stops=None, work_dir=None, limit=0, page=0):
+            self.drawn = (dict(mapping), gradient_stops, limit, page)
+            picture = Path(work_dir) / "result.png"
+            Image.new("RGB", (6, 4), "#2A9D8F").save(picture)
+            return picture
+
+    bridge = DrawingBridge([])
+    link = app_links.program_links(start=False)["ai"]
+    link._factory, link.work_dir = (lambda: bridge), tmp_path
+    source = tmp_path / "art.ai"
+    source.write_bytes(b"%PDF")
+    recipe = Recipe(["#0EA5E9", "#8B5CF6", "#000000"], ["#F4A261", "#2A9D8F", "#264653"])
+    request = ExportRequest(str(source), "ai", 1, recipe, tmp_path / "art - Colorroom.ai", (), {})
+    picture = link.exact_preview(request)
+    assert picture.shape == (4, 6, 4) and tuple(picture[0, 0]) == (42, 157, 143, 255)
+    mapping, decide, limit, page = bridge.drawn
+    assert mapping["#000000"] == "#264653" and decide(["#0EA5E9", "#8B5CF6"]) == ["#F4A261", "#2A9D8F"]
+    assert (limit, page) == (app_links.EXACT_PREVIEW_LIMIT, 1)  # the second artboard, as shown
+    assert not (tmp_path / "result.png").exists() and bridge.applied == []
+    link.exact_preview(request)
+    assert bridge.reads == 1
+    del bridge.drawn
+    assert link.exact_preview(dataclasses.replace(request, recipe=Recipe(list(recipe.colors), [None, None, None]))) is None
+    assert not hasattr(bridge, "drawn")  # nothing changes: Illustrator is not asked to draw
+    link.forget_previews()  # a bridge without previews to forget is fine
+    with pytest.raises(NotImplementedError):
+        app_links.program_links(start=False)["indd"]._draw(request, None)
+
+
 # ---- Photoshop, tone first (launch plan R6) --------------------------------------------------
 
 #: The Photoshop test document's main colors, and a new palette (#457B9D keeps its color).
@@ -257,7 +302,7 @@ def test_the_photoshop_link_draws_the_exact_preview(tmp_path):
     assert bridge.forgot
     link.exact_preview(request_for(source, TONE_RECIPE))
     assert bridge.reads == 2
-    assert not hasattr(links["ai"], "exact_preview") and not hasattr(links["indd"], "exact_preview")
+    assert (links["psd"].exact_pages, links["ai"].exact_pages, links["indd"].exact_pages) == ("one", "all", "")
 
 
 def test_tone_plan_explains_flat_palettes_left_out_colors_and_profiles():

@@ -25,9 +25,9 @@ into clean SVG or PDF shapes, one per color, that open in Illustrator as editabl
 
 - **The quick preview is close, the export is exact.** The quick preview recolors a picture of
   your file; the exported file has the exact colors on its layers. For Photoshop files, **Show
-  exact preview** lets Photoshop draw the result itself, so the preview is the export
-  (Photoshop needs a few seconds for each picture). Illustrator and InDesign files only have
-  the quick preview for now.
+  exact preview** lets Photoshop or Illustrator draw the result itself, so the preview is the
+  export (the program needs a few seconds for each picture). InDesign files, and Photoshop
+  files with several artboards, only have the quick preview for now.
 - Photoshop: pixel layers and smart object contents are not changed by the Photoshop route;
   CMYK and 32-bit documents are not supported yet.
 - Illustrator: extra fills and strokes from the Appearance panel, effects, graphic styles,

@@ -36,17 +36,14 @@ class ExactPreview(_Base):
     # ----------------------------------------------------------------------------------
 
     def exact_possible(self) -> bool:
-        """True when the program that writes the export can also draw its picture: a Photoshop
-        file of one page, with Photoshop on this computer."""
+        """True when the program that writes the export can also draw its picture
+        (`ProgramLink.exact_pages`): Photoshop for a file of one page, Illustrator for any
+        artboard. A link without `exact_pages` that has `exact_preview` draws single pages."""
         link = self.app_link()
-        return (
-            link is not None
-            and callable(getattr(link, "exact_preview", None))
-            and self._layers is not None
-            and bool(self._upload_path)
-            and self.source_format() in ("psd", "psb")
-            and (self._document is None or self._document.page_count == 1)
-        )
+        if link is None or not callable(getattr(link, "exact_preview", None)) or self._layers is None or not self._upload_path:
+            return False
+        pages = getattr(link, "exact_pages", "one")
+        return pages == "all" or (pages == "one" and (self._document is None or self._document.page_count == 1))
 
     def _exact_wanted(self) -> tuple:
         """The choices a picture of the result depends on."""

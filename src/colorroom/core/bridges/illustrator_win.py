@@ -57,6 +57,8 @@ from .base import (
 PROGID = "Illustrator.Application"
 EXTENSIONS = (".ai",)
 READ_TRIES, READ_PAUSE = 3, 0.5  # see `IllustratorBridge.read_raw`
+#: The copy `IllustratorBridge.preview` lets Illustrator try colors on, and its picture.
+TRY_SUFFIX = ".colorroom-try"
 PLAIN = ("rgb", "cmyk", "gray", "lab")  # color types that are set directly on an object
 SWATCHED = ("global", "spot")  # color types that point at a swatch
 
@@ -186,6 +188,12 @@ def same_color(a: Optional[dict], b: Optional[dict], tolerance: float = 0.01) ->
 
 
 # ---- turning Illustrator's answer into a manifest ----------------------------------------------
+
+
+def _refused_for_a_moment(error: BridgeError) -> bool:
+    """True for Illustrator's "PARM" error: it refuses a call on a document it has just opened
+    and answers the same call a moment later (seen live, more often right after it started)."""
+    return "PARM" in f"{error.message} {error.detail}"
 
 
 def _ordered(raw: dict) -> list[tuple[str, dict]]:
@@ -751,6 +759,7 @@ class IllustratorBridge(Bridge):
         self.start = start  # may Colorroom start Illustrator when it is not open?
         self.answer_timeout = answer_timeout
         self._local = threading.local()
+        self._try_files: set = set()  # what `preview` left in its work folder
 
     # -- reaching Illustrator
 
@@ -906,9 +915,9 @@ class IllustratorBridge(Bridge):
             try:
                 return self.run_script("illustrator_read.jsx", arguments)
             except BridgeError as error:
-                if attempt == READ_TRIES or "PARM" not in f"{error.message} {error.detail}":
+                if attempt == READ_TRIES or not _refused_for_a_moment(error):
                     raise
-                time.sleep(READ_PAUSE)
+                time.sleep(READ_PAUSE * attempt)
         raise AssertionError("unreachable")
 
     def read(self, path=None, *, work_dir=None, preview: bool = True, leave_open: bool = False) -> Manifest:
@@ -942,6 +951,97 @@ class IllustratorBridge(Bridge):
         text = json.dumps(data, indent=2, ensure_ascii=False) + "\n"
         manifest_file.write_text(text, encoding="utf-8", newline="\n")
         return parse_manifest(text, manifest_file)
+
+    # -- the picture of the result, with nothing saved
+
+    def preview(
+        self,
+        source_path,
+        mapping: Mapping[str, str],
+        *,
+        gradient_stops: Optional[Callable[[Sequence[str]], Sequence[str]]] = None,
+        work_dir=None,
+        limit: int = 0,
+        page: int = 0,
+        change_hidden: bool = False,
+        change_locked: bool = False,
+        change_missing_fonts: bool = False,
+        change_swatches: bool = True,
+    ) -> Path:
+        """A picture of what `apply` would save, drawn by Illustrator; nothing is saved.
+
+        Illustrator opens a copy kept in `work_dir` (never the original), makes the changes
+        `apply` makes, exports artboard `page` as a PNG (longest side about `limit` pixels, 0
+        for 100%) and closes the copy without saving. The copy is kept for the next picture
+        and made again when the original changed; `forget_previews` deletes it. Returns the
+        PNG's path; the caller deletes it after reading.
+        """
+        changes = normalize_mapping(mapping)
+        if not changes and gradient_stops is None:
+            raise BridgeError("No color is set to change, so there is nothing to draw.", code="no-changes")
+        source = Path(source_path).resolve()
+        if not source.is_file():
+            raise BridgeError(f"Colorroom cannot find the file {source.name}.", code="missing")
+        if source.suffix.lower() not in self.extensions:
+            raise BridgeError(f"{source.name} is not an Illustrator file.", code="type")
+        work = Path(work_dir) if work_dir is not None else Path(tempfile.gettempdir()) / "Colorroom"
+        work.mkdir(parents=True, exist_ok=True)
+        work = work.resolve()  # the program needs the whole path
+        # No spaces: Illustrator writes a hyphen for every space in the name of a PNG it exports.
+        stem = re.sub(r'[<>:"/\\|?*\s\x00-\x1f]', "_", source.stem) or "document"
+        copy = work / f"{stem}{TRY_SUFFIX}{source.suffix.lower()}"
+        picture = work / f"{stem}{TRY_SUFFIX}.png"
+        facts = source.stat()
+        if self._is_open(copy):  # left open by a picture that was interrupted
+            self.run_script("illustrator_close.jsx", {"path": _posix(copy)})
+        if not copy.is_file() or (copy.stat().st_size, copy.stat().st_mtime_ns) != (facts.st_size, facts.st_mtime_ns):
+            shutil.copy2(source, copy)  # copy2 keeps the date, which says later that the copy is current
+        self._try_files.update({copy, picture})
+        picture.unlink(missing_ok=True)
+        for attempt in range(1, READ_TRIES + 1):
+            self.run_script("illustrator_open.jsx", {"path": _posix(copy)})
+            try:
+                plan = gradient_plan(self.read_raw(copy), gradient_stops) if gradient_stops is not None else {}
+                if not changes and not any(new for stops in plan.values() for new in stops):
+                    raise BridgeError("No color is set to change, so there is nothing to draw.", code="no-changes")
+                job = {
+                    "path": _posix(copy),
+                    "mapping": changes,
+                    "includeLocked": change_locked,
+                    "includeHidden": change_hidden,
+                    "includeMissingFonts": change_missing_fonts,
+                    "swatches": change_swatches,
+                }
+                if plan:
+                    job["gradients"] = plan
+                self.run_script("illustrator_apply.jsx", job)
+                self.run_script(
+                    "illustrator_picture.jsx", {"path": _posix(copy), "preview": _posix(picture), "board": max(0, int(page)), "limit": max(0, int(limit))}
+                )
+                break
+            except BridgeError as error:
+                # Nothing is ever saved here, so when Illustrator refuses for a moment the whole
+                # picture is simply drawn again on the copy, opened afresh.
+                if attempt == READ_TRIES or not _refused_for_a_moment(error):
+                    raise
+                time.sleep(READ_PAUSE * attempt)
+            finally:
+                try:
+                    self.run_script("illustrator_close.jsx", {"path": _posix(copy)})  # without saving
+                except BridgeError:
+                    pass  # the next picture closes it first
+        if not picture.is_file():
+            raise BridgeError("Illustrator could not draw the picture of the result.", code="preview")
+        return picture
+
+    def forget_previews(self) -> None:
+        """Delete the copies and pictures `preview` left in its work folder."""
+        for path in list(self._try_files):
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                continue  # still open in Illustrator: the next call tries again
+            self._try_files.discard(path)
 
     def _is_open(self, path: Path) -> bool:
         wanted = str(Path(path).resolve()).casefold()

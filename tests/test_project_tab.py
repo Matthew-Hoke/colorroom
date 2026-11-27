@@ -394,6 +394,50 @@ def test_photoshop_draws_the_exact_preview_when_asked(app, window, tmp_path, mon
     assert "forgot" in events
 
 
+def test_which_pages_a_program_can_draw_decides_the_exact_preview(app, window, tmp_path):
+    """Illustrator draws any artboard (`exact_pages` "all"); Photoshop only files of one page."""
+    from make_pdf import BRAND_GUIDE, write_pdf
+
+    project = window.project
+    art = write_pdf(tmp_path / "boards.ai", BRAND_GUIDE[:2])  # an Illustrator file is a PDF inside: two artboards
+    drawn = []
+
+    class FakeProgram:
+        exact_pages = "all"
+
+        def available(self):
+            return True
+
+        def export(self, request, progress, cancelled):
+            raise AssertionError("not in this test")
+
+        def exact_preview(self, request, progress, cancelled):
+            drawn.append(request.page)
+            picture = np.zeros((20, 30, 4), dtype=np.uint8)
+            picture[...] = (10, 200, 30, 255)
+            return picture
+
+    link = FakeProgram()
+    project.set_app_links({"ai": link})
+    assert project.load_upload(art) and project.page_spin.maximum() == 2
+    assert project.exact_possible() and project.exact_button.isVisibleTo(window)
+    assert "Illustrator" in project.exact_button.toolTip()
+    project.exact_button.click()
+    wait_for(app, lambda: not project.is_drawing())
+    assert drawn == [0] and project.exact_showing()
+    assert project.accuracy_label.text() == "Drawn by Illustrator: the exported file matches this preview."
+    project.show_page(1)  # the other artboard gets its own picture
+    assert not project.exact_showing()
+    wait_for(app, lambda: not project.is_drawing())
+    assert drawn == [0, 1] and project.exact_showing()
+    link.exact_pages = "one"  # as Photoshop: several pages, no exact preview
+    project.show_page(0)
+    settle(app, 0.7)
+    assert not project.exact_possible() and not project.exact_button.isVisibleTo(window) and drawn == [0, 1]
+    link.exact_pages = ""
+    assert not project.exact_possible()
+
+
 def test_indesign_files_get_a_plain_answer(app, window, tmp_path):
     project = window.project
     indd = tmp_path / "brochure.indd"

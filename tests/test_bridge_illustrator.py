@@ -20,7 +20,9 @@ import shutil
 from pathlib import Path
 from urllib.parse import unquote
 
+import numpy as np
 import pytest
+from PIL import Image
 
 from colorroom.core.bridges import base
 from colorroom.core.bridges import illustrator_win as ai
@@ -384,6 +386,8 @@ class FakeIllustrator(ai.IllustratorBridge):
         self.open_documents, self.fail_on = list(open_documents), fail_on
         self.reads = 0
         self.forget_gradients = False  # True: the script answers as if it had not touched a gradient
+        self.forget_picture = False  # True: the picture script writes no file
+        self.always_before = False  # True: every read answers with the document as it was
 
     def _open_documents(self):
         return self.open_documents
@@ -399,6 +403,10 @@ class FakeIllustrator(ai.IllustratorBridge):
             if (args or {}).get("path") and isinstance(answer.get("document"), dict):
                 answer["document"]["path"] = str(Path(unquote(args["path"])))  # like File(path).fsName
             return answer
+        if name == "illustrator_picture.jsx" and not self.forget_picture:
+            Image.new("RGB", (8, 6), "#2A9D8F").save(str(Path(unquote(args["preview"]))))
+        if name == "illustrator_read.jsx" and self.always_before:
+            return copy.deepcopy(self.before)
         if name == "illustrator_apply.jsx":
             made = {} if self.forget_gradients else ai.rgb_gradient_targets(args.get("gradients") or {})
             return {"ok": True, "targets": ai.rgb_targets(args["mapping"]), "gradientTargets": made, "changes": [], "skipped": [], "colorMode": "RGB"}
@@ -495,6 +503,75 @@ def test_a_read_illustrator_refuses_for_a_moment_is_asked_again(snapshot, monkey
     with pytest.raises(BridgeError, match="damaged"):
         other.read_raw(KIT / "x.ai")
     assert len(calls) == 1
+
+
+def test_preview_draws_on_a_temporary_copy_and_never_saves(snapshot, work, monkeypatch):
+    """Preview = export (launch plan P1) for Illustrator: open a copy in the work folder, make
+    the export's changes, export one artboard, close without saving."""
+    monkeypatch.setattr(ai, "READ_PAUSE", 0)
+    source = work / "My poster.ai"
+    source.write_bytes(b"%PDF-1.6 test file, not a real document\n")
+    folder = work / "pictures"
+    bridge = FakeIllustrator(snapshot, snapshot)
+    bridge.always_before = True
+    decide = _decide(*SKY_TABLE)
+    picture = bridge.preview(source, MAPPING, gradient_stops=decide, work_dir=folder, limit=1100, page=1)
+    assert picture == folder / "My_poster.colorroom-try.png" and Image.open(picture).size == (8, 6)  # no spaces in the name
+    sent = [name for name, _ in bridge.sent]
+    assert sent == ["illustrator_open.jsx", "illustrator_read.jsx", "illustrator_apply.jsx", "illustrator_picture.jsx", "illustrator_close.jsx"]
+    assert "illustrator_save.jsx" not in sent
+    copy_file = folder / "My_poster.colorroom-try.ai"
+    for name, args in bridge.sent:
+        assert Path(unquote(args["path"])) == copy_file, name  # every script works on the copy
+    jobs = dict(bridge.sent)
+    assert jobs["illustrator_apply.jsx"]["gradients"] == {"Test Sky": ["#F4A261", "#2A9D8F"]}
+    assert (jobs["illustrator_picture.jsx"]["board"], jobs["illustrator_picture.jsx"]["limit"]) == (1, 1100)
+    assert sorted(item.name for item in work.iterdir() if item.is_file()) == ["My poster.ai"]  # nothing beside the original
+    made = copy_file.stat().st_ctime_ns
+    bridge.preview(source, MAPPING, work_dir=folder)  # the same copy serves the next picture; no read without a gradient rule
+    assert copy_file.stat().st_ctime_ns == made and [name for name, _ in bridge.sent[5:]].count("illustrator_read.jsx") == 0
+    source.write_bytes(b"%PDF-1.6 saved again by the person\n")
+    bridge.preview(source, MAPPING, work_dir=folder)
+    assert copy_file.read_bytes() == source.read_bytes()
+    # A copy an interrupted picture left open is closed before it is opened again.
+    stuck = FakeIllustrator(snapshot, snapshot, open_documents=[{"name": copy_file.name, "path": str(copy_file), "saved": True}])
+    stuck.preview(source, MAPPING, work_dir=folder)
+    assert [name for name, _ in stuck.sent][:2] == ["illustrator_close.jsx", "illustrator_open.jsx"]
+    # Nothing to draw, a failing script and a missing picture: always closed, plain words.
+    with pytest.raises(BridgeError, match="nothing to draw"):
+        bridge.preview(source, {}, work_dir=folder)
+    idle = FakeIllustrator(snapshot, snapshot)
+    idle.always_before = True
+    with pytest.raises(BridgeError, match="nothing to draw"):
+        idle.preview(source, {}, gradient_stops=lambda stops: stops, work_dir=folder)
+    assert [name for name, _ in idle.sent][-1] == "illustrator_close.jsx"
+    failing = FakeIllustrator(snapshot, snapshot, fail_on="illustrator_apply.jsx")
+    with pytest.raises(BridgeError, match="reported a problem"):
+        failing.preview(source, MAPPING, work_dir=folder)
+    assert [name for name, _ in failing.sent][-1] == "illustrator_close.jsx"
+    # Illustrator refuses for a moment ("PARM"): the copy is closed, opened afresh and drawn again.
+    class Moody(FakeIllustrator):
+        refused = 0
+
+        def run_script(self, script, args=None, *, start=None):
+            if Path(script).name == "illustrator_apply.jsx" and self.refused < 1:
+                self.refused += 1
+                self.sent.append(("refused", dict(args or {})))
+                raise BridgeError("Illustrator reported a problem: an Illustrator error occurred: 1346458189 ('PARM')", code="script")
+            return super().run_script(script, args, start=start)
+
+    moody = Moody(snapshot, snapshot)
+    assert moody.preview(source, MAPPING, work_dir=folder).is_file()
+    assert [name for name, _ in moody.sent] == [
+        "illustrator_open.jsx", "refused", "illustrator_close.jsx",
+        "illustrator_open.jsx", "illustrator_apply.jsx", "illustrator_picture.jsx", "illustrator_close.jsx",
+    ]
+    blank = FakeIllustrator(snapshot, snapshot)
+    blank.forget_picture = True
+    with pytest.raises(BridgeError, match="could not draw"):
+        blank.preview(source, MAPPING, work_dir=folder)
+    bridge.forget_previews()
+    assert not list(folder.glob("*colorroom-try*"))
 
 
 def test_script_errors_become_plain_messages():
@@ -655,3 +732,34 @@ def test_live_gradients_go_tone_first(work):
     assert any("1 gradient was recolored as a whole" in note for note in report.notes)
     saved = _call(bridge.read, Path(report.saved), work_dir=work / "read")
     assert [part.hex for part in _entry(saved, "Sky").parts] == ["#F4A261", "#2A9D8F"]
+
+
+@pytest.mark.illustrator
+def test_live_preview_is_the_export_and_saves_nothing(work):
+    """Preview = export (launch plan P1) for Illustrator: the picture drawn from the temporary
+    copy shows the same colors as the saved export, for each artboard, and saves nothing."""
+    bridge = _live_bridge()
+    source = _make_document(bridge, work, "RGB")
+    original = hashlib.sha256(source.read_bytes()).hexdigest()
+    beside = sorted(item.name for item in work.iterdir() if item.is_file())
+    decide = _decide(*SKY_TABLE)
+    folder = work / "pictures"
+    first = _call(bridge.preview, source, MAPPING, gradient_stops=decide, work_dir=folder)
+    drawn = np.asarray(Image.open(first).convert("RGB")).copy()
+    assert drawn.shape[:2] == (600, 800)  # the first artboard at 100%
+    second = _call(bridge.preview, source, MAPPING, gradient_stops=decide, work_dir=folder, page=1, limit=800)
+    assert Image.open(second).size == (800, 600)  # the 400 × 300 "Card" artboard, twice as large
+    assert sorted(item.name for item in work.iterdir() if item.is_file()) == beside
+    assert hashlib.sha256(source.read_bytes()).hexdigest() == original
+    assert not any(document.get("path") and "colorroom-try" in document["path"] for document in bridge._open_documents())
+    report = _call(bridge.apply, source, MAPPING, gradient_stops=decide)
+    assert report.ok, report.summary()
+    points = {"card": (190, 130), "global": (290, 300), "spot": (290, 390), "locked": (630, 170), "badge back": (720, 90)}
+    saved = _render(Path(report.saved), points)
+    assert saved["card"] == "#E63946" and saved["global"] == "#7C3AED"
+    for name, (x, y) in points.items():
+        assert "#%02X%02X%02X" % tuple(drawn[y, x]) == saved[name], name
+    before = np.asarray(Image.open(_call(bridge.read, source, work_dir=work / "read").preview).convert("RGB"))
+    assert not np.array_equal(drawn, before)  # and it is not the original
+    bridge.forget_previews()
+    assert not list(folder.glob("*colorroom-try*"))

@@ -551,6 +551,7 @@ class PhotoshopBridge(Bridge):
             raise BridgeError(f"{source.name} is not a Photoshop file.", code="type")
         work = Path(work_dir) if work_dir is not None else Path(tempfile.gettempdir()) / "Colorroom"
         work.mkdir(parents=True, exist_ok=True)
+        work = work.resolve()  # the program needs the whole path
         stem = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", source.stem) or "document"
         copy = work / f"{stem}{TRY_SUFFIX}{source.suffix.lower()}"
         picture = work / f"{stem}{TRY_SUFFIX}.png"

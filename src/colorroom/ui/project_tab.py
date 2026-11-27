@@ -416,11 +416,6 @@ class ProjectPage(ProjectFiles, ProjectExports, ExactPreview, QWidget):
         self.exact_button = QPushButton("Show exact preview")
         self.exact_button.setProperty("link", True)
         self.exact_button.setProperty("inline", True)  # as tall as the line of text it sits in
-        self.exact_button.setToolTip(
-            "Photoshop tries your colors on a temporary copy and sends back the picture, so the preview is "
-            "what the export will be. Nothing is saved. After that it follows every change you make."
-        )
-        self.exact_button.setAccessibleName("Show exact preview, drawn by Photoshop")
         self.exact_button.hide()
         accuracy_row = QHBoxLayout()
         accuracy_row.setSpacing(10)
@@ -960,6 +955,12 @@ class ProjectPage(ProjectFiles, ProjectExports, ExactPreview, QWidget):
         self.contrast_label.setText(rules.contrast_line(roles.text, roles.background) if roles is not None else "Choose a palette to see the contrast.")
         source, app = self.source_format(), self.app_found()
         state = self.exact_state()
+        program = rules.APP_NAMES.get(source, "The design program")
+        self.exact_button.setToolTip(
+            f"{program} tries your colors on a temporary copy and sends back the picture, so the preview is "
+            "what the export will be. Nothing is saved. After that it follows every change you make."
+        )
+        self.exact_button.setAccessibleName(f"Show exact preview, drawn by {program}")
         self.accuracy_label.setText(rules.accuracy_line(source, app, state))
         self.exact_button.setVisible(self.exact_possible() and not state and (not self._exact_on or self._exact_failed == self._exact_wanted()))
         if self._exact_on and self.exact_possible() and not self.exact_showing() and self._exact_failed != self._exact_wanted():
