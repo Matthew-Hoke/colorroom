@@ -31,7 +31,7 @@ import io
 import os
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Callable, Optional
+from typing import Any, Callable, Optional
 
 import numpy as np
 
@@ -570,6 +570,28 @@ def _refuse(partial: Path, why: str) -> ExportError:
     return ExportError(f"The saved file did not read back correctly ({why}), so it was removed. Nothing was changed. Choose PNG or TIFF instead.")
 
 
+HIDDEN_WHY = "hidden"
+EFFECTS_WHY = "layer effects keep their own colors"
+ADJUSTMENT_WHY = "an adjustment layer"
+
+
+def kept_layers(scope) -> list[tuple[Any, str, str]]:
+    """The layers of `scope` (a psd-tools document or artboard) that keep their colors when
+    Colorroom writes the Photoshop file itself: (layer, name in the report, why), bottom to
+    top. `export_psd` reports exactly these; `core.what_stays` shows them before the export."""
+    kept = []
+    for layer in scope.descendants():
+        if layer.is_group():
+            continue
+        if not layer.is_visible():
+            kept.append((layer, layer.name, HIDDEN_WHY))
+        elif layer.kind != "pixel":
+            kept.append((layer, layer.name, _WHY.get(layer.kind, ADJUSTMENT_WHY)))
+        elif layer.has_effects():
+            kept.append((layer, f"Effects on {layer.name}", EFFECTS_WHY))
+    return kept
+
+
 def export_psd(
     source,
     recipe: Recipe,
@@ -656,14 +678,7 @@ def export_psd(
     check()
     faithful = before is not None and before.shape[:2] == (height, width) and (stored is None or _same(before, stored))
     layers = [layer for layer in scope.descendants() if not layer.is_group()]
-    kept = []
-    for layer in layers:
-        if not layer.is_visible():
-            kept.append((layer.name, "hidden"))
-        elif layer.kind != "pixel":
-            kept.append((layer.name, _WHY.get(layer.kind, "an adjustment layer")))
-        elif layer.has_effects():
-            kept.append((f"Effects on {layer.name}", "layer effects keep their own colors"))
+    kept = [(name, why) for _, name, why in kept_layers(scope)]
 
     if faithful:
         changed = []

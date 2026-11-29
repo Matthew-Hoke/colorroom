@@ -719,6 +719,30 @@ def test_live_tone_first(live):
 
 
 @pytest.mark.photoshop
+def test_live_what_stays_is_what_photoshop_leaves(live):
+    """The layers Colorroom names before an export (`core.what_stays`, read with psd-tools) are
+    the layers Photoshop's own export leaves as they are, and nothing it changes is named."""
+    from colorroom.core import app_links, documents, what_stays
+    from colorroom.core.file_export import Recipe
+
+    bridge, document, work = live
+    stays = what_stays.photoshop(documents.PsdDocument(str(document))._psd)
+    groups = {group.heading: group.layers for group in stays.groups}
+    plan = app_links.tone_plan(bridge.read(document, work_dir=work, preview=False), Recipe(*TONE_RECIPE_COLORS))
+    report = bridge.apply(document, plan.mapping, LIVE / "ps-bridge-test - Colorroom S.psd", parts=plan.parts)
+    assert report.ok, report.summary()
+    reasons = {item.path: item.reason for item in report.skipped}
+    assert groups[what_stays.LOCKED] == [path for path, reason in reasons.items() if reason == "locked in Photoshop"] == ["Group A / Locked fill"]
+    assert groups[what_stays.ADJUSTMENTS] == ["Gradient Map"] and "Gradient Map" in reasons
+    pictures = {name.split(" (")[0] for name in groups[what_stays.PICTURES]}
+    assert {"Smart photo", "Photo pixels", "Gray ramp", "Background"} <= pictures & set(reasons)
+    named = {name.split(" (")[0] for names in groups.values() for name in names if "(its effects change)" not in name}
+    changed = {layer.path for layer in report.changed}
+    assert changed and not changed & named
+    assert "Group A / Hidden fill" in changed  # hidden layers change, so they are not named
+
+
+@pytest.mark.photoshop
 def test_live_locked_and_hidden_options(live):
     bridge, document, work = live
     save_as = LIVE / "ps-bridge-test - Colorroom B.psd"

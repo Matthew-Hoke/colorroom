@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "colorroom-fable"
-version = "3.7.0"
+version = "3.8.0"
 description = "Colorroom FABLE: find the colors in any image and build palettes from them."
 readme = "README.md"
 license = "MIT"

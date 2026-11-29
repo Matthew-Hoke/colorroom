@@ -254,6 +254,16 @@ def main() -> int:
     shot("27-your-project-roles")
     project.roles_toggle.setChecked(False)
 
+    # What the export leaves as it is, named before the export (3.8), when Photoshop writes it.
+    project.set_app_links({"psd": lambda request, progress, cancelled: None})
+    project.show_what_stays(True)
+    settle(0.3)
+    project.side_scroll.ensureWidgetVisible(project.stays_details)
+    settle(0.1)
+    shot("35-your-project-what-stays")
+    project.show_what_stays(False)
+    project.set_app_links(None)
+
     # A web page picture with a photo: the photo is left out of the recoloring.
     project.set_upload(np.ascontiguousarray(picture), "a web page")
     shot("31-your-project-photos-left-out")

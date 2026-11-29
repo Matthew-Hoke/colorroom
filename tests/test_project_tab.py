@@ -314,6 +314,33 @@ def test_app_links_take_over_the_export_button(app, window, tmp_path, monkeypatc
     assert project.export_button.text() == "Export as PSD…"
 
 
+def test_the_tab_names_what_the_export_leaves_as_it_is(app, window, tmp_path):
+    """Before the export, the layers it will leave alone are named (the old review's W5)."""
+    project = window.project
+    source = poster_psd(tmp_path / "poster.psd")  # two pixel layers
+    assert project.load_upload(source)
+    settle(app, 0.7)
+    # Colorroom writes the Photoshop file itself: it recolors pixel layers, so nothing to list.
+    assert project.what_stays() is not None and project.what_stays().empty
+    assert not project.stays_note.isVisibleTo(window) and not project.stays_toggle.isVisibleTo(window)
+    # Photoshop writes it: both pixel layers stay as they are, by name, and the button says so too.
+    project.set_app_links({"psd": lambda request, progress, cancelled: None})
+    settle(app, 0.7)
+    assert project.stays_note.isVisibleTo(window) and project.stays_note.text() == "Stays as it is: 2 pictures."
+    assert project.stays_toggle.text() == "Show the layers" and not project.stays_details.isVisibleTo(window)
+    assert "Stays as it is: 2 pictures." in project.export_button.toolTip()
+    project.stays_toggle.click()
+    assert project.stays_details.isVisibleTo(window) and "“Block”, “Paper”" in project.stays_details.text()
+    assert project.stays_toggle.text() == "Hide the layers"
+    project.show_what_stays(False)
+    assert not project.stays_details.isVisibleTo(window) and not project.stays_toggle.isChecked()
+    # Other files: no list.
+    assert project.load_upload(stripes_png(tmp_path / "stripes.png"))
+    settle(app, 0.7)
+    assert project.what_stays() is None and not project.stays_note.isVisibleTo(window)
+    project.set_app_links(None)
+
+
 def test_photoshop_draws_the_exact_preview_when_asked(app, window, tmp_path, monkeypatch):
     """Preview = export (launch plan P1): asked once, then after every change, one at a time."""
     project = window.project

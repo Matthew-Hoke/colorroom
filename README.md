@@ -17,7 +17,7 @@ internet.
 
 ![Colorroom FABLE showing an image, its palette and the shade inspector](docs/screenshots/03-inspect-swatch.png)
 
-**Status:** version 3.7, for Windows. macOS support is planned. What works, the known limits
+**Status:** version 3.8, for Windows. macOS support is planned. What works, the known limits
 and what comes next are in [ROADMAP.md](ROADMAP.md). The original browser version,
 Colorroom 1.7, is still here: download [`legacy/index.html`](legacy/index.html) and open it in
 a browser.
@@ -84,6 +84,10 @@ ready for real work. **Library** keeps the palettes you want to come back to, in
   adjustment layer: Colorroom changes only shapes, fill layers, strokes, layer effects, gradients
   and text colors, and adds nothing to your file. The preview leaves the same areas alone, pixel
   by pixel, so artwork on top of a picture is still recolored.
+- **Stays as it is** (Photoshop files): before you export, a line under the colors counts the
+  layers the export will leave alone, and **Show the layers** names each one with the reason
+  (locked in Photoshop, inside a locked group, adjustment layer, picture). It is read from the
+  file itself, so Photoshop does not have to open.
 - **Photos: Keep · Greyscale · Palette tones** (for images and files Colorroom writes itself):
   photos never take the palette's colors directly. Keep (the default) leaves them as they are;
   Greyscale makes them black and white; Palette tones maps their light and dark onto your
@@ -304,6 +308,15 @@ To report a security problem, see [SECURITY.md](SECURITY.md).
 ## License
 
 MIT. See [LICENSE](LICENSE).
+
+## What is new in 3.8
+
+- **Know what stays before you export.** For Photoshop files, the Project tab now says which
+  layers the export will leave as they are, before you export: layers locked in Photoshop,
+  layers inside a locked group, adjustment layers and pictures. **Show the layers** names each
+  one and says why. When Colorroom writes the Photoshop file itself (no Photoshop on the
+  computer), the list shows what it cannot change: text, shapes, fill layers, smart objects,
+  effects and hidden layers.
 
 ## What is new in 3.7
 

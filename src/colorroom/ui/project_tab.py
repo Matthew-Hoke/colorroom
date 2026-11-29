@@ -52,6 +52,7 @@ from PySide6.QtWidgets import (
 )
 
 from ..core import designer, documents, project_file, tonemap
+from ..core import what_stays as stay_rules
 from ..core import palette_fit as fit
 from ..core import project as rules
 from ..core.designer import Library, PaletteColor, Project
@@ -124,6 +125,8 @@ class ProjectPage(ProjectFiles, ProjectExports, ExactPreview, QWidget):
         self._facts = rules.FileFacts("")
         self._before = False
         self._show_small = False
+        self._stays_open = False  # the "Stays as it is" list is unfolded
+        self._stays: tuple = ((), None)  # (what it was made for, `what_stays.Stays` or None)
         # Background work and links
         self._export_tasks: dict[int, Task] = {}
         self._open_tasks: dict[int, Task] = {}
@@ -367,6 +370,20 @@ class ProjectPage(ProjectFiles, ProjectExports, ExactPreview, QWidget):
         column.addWidget(self.small_toggle, 0, Qt.AlignmentFlag.AlignLeft)
         self.photo_note = small_label()
         column.addWidget(self.photo_note)
+        # What the export leaves as it is, named before the export (the old review's W5)
+        self.stays_note = small_label()
+        self.stays_note.setAccessibleName("What the export leaves as it is")
+        column.addWidget(self.stays_note)
+        self.stays_toggle = QPushButton("Show the layers")
+        self.stays_toggle.setProperty("link", True)
+        self.stays_toggle.setCheckable(True)
+        self.stays_toggle.setToolTip("Every layer the export leaves as it is, by name, and why")
+        column.addWidget(self.stays_toggle, 0, Qt.AlignmentFlag.AlignLeft)
+        self.stays_details = small_label()
+        self.stays_details.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.stays_details.setAccessibleName("The layers the export leaves as they are")
+        self.stays_details.hide()
+        column.addWidget(self.stays_details)
         self.photo_row = QWidget()
         photos_row = QHBoxLayout(self.photo_row)
         photos_row.setContentsMargins(0, 0, 0, 0)
@@ -459,6 +476,7 @@ class ProjectPage(ProjectFiles, ProjectExports, ExactPreview, QWidget):
         self.role_chooser.changed.connect(self._roles_changed)
         self.roles_toggle.toggled.connect(self._toggle_roles)
         self.small_toggle.clicked.connect(self._toggle_small)
+        self.stays_toggle.toggled.connect(self.show_what_stays)
         self.export_button.clicked.connect(self.export_primary)
         self.exact_button.clicked.connect(self.show_exact)
         self.save_palette_button.clicked.connect(self.save_to_my_palette)
@@ -952,6 +970,7 @@ class ProjectPage(ProjectFiles, ProjectExports, ExactPreview, QWidget):
         self.photo_row.setVisible(self._layers is not None and not self.pictures_stay())
         for mode, button in self.photo_buttons.items():
             button.setChecked(mode == self._photo_mode)
+        stays = self._show_what_stays()
         self.contrast_label.setText(rules.contrast_line(roles.text, roles.background) if roles is not None else "Choose a palette to see the contrast.")
         source, app = self.source_format(), self.app_found()
         state = self.exact_state()
@@ -966,10 +985,48 @@ class ProjectPage(ProjectFiles, ProjectExports, ExactPreview, QWidget):
         if self._exact_on and self.exact_possible() and not self.exact_showing() and self._exact_failed != self._exact_wanted():
             self._exact_timer.start()  # asked once the choices have stopped changing
         self.export_button.setText(rules.export_label(source, app))
-        self.export_button.setToolTip(self._export_tip(source, app))
+        tip = self._export_tip(source, app)
+        if stays is not None and stays.line():
+            tip += "\n" + stays.line()
+        self.export_button.setToolTip(tip)
         self.export_button.setEnabled(not busy and (app or source != "indd"))
         self.export_arrow.setEnabled(not busy)
         self._rebuild_export_menu(source, app)
+
+    def what_stays(self) -> Optional[stay_rules.Stays]:
+        """What the main export leaves as it is (`core.what_stays`), for a Photoshop file;
+        None for any other file. Photoshop's rules when Photoshop writes the export, else
+        Colorroom's own for the artboard on show."""
+        if self._layers is None or self.source_format() not in ("psd", "psb") or self._document is None:
+            return None
+        writes = self._layers_stay()
+        key = (id(self._document), self._upload_page, writes)
+        if self._stays[0] != key:
+            self._stays = (key, stay_rules.for_document(self._document, self._upload_page, writes))
+        return self._stays[1]
+
+    def show_what_stays(self, on: bool) -> None:
+        """Unfold (or fold) the list of layers the export leaves as they are."""
+        self._stays_open = bool(on)
+        self._show_what_stays()
+
+    def _show_what_stays(self) -> Optional[stay_rules.Stays]:
+        stays = self.what_stays()
+        details = stays.details() if stays is not None else ""
+        line = stays.line() if stays is not None else ""
+        if stays is not None and not line and self._layers_stay():
+            line = "Every layer can change color."
+        self.stays_note.setText(line)
+        self.stays_note.setVisible(bool(line))
+        self.stays_toggle.setVisible(bool(details))
+        if self.stays_toggle.isChecked() != self._stays_open:
+            self.stays_toggle.blockSignals(True)
+            self.stays_toggle.setChecked(self._stays_open)
+            self.stays_toggle.blockSignals(False)
+        self.stays_toggle.setText("Hide the layers" if self._stays_open else ("Show the layers" if stays is not None and stays.groups else "Show why"))
+        self.stays_details.setText(details)
+        self.stays_details.setVisible(bool(details) and self._stays_open)
+        return stays
 
     def _show_swatches(self) -> None:
         shown = (tuple(self._colors), tuple(self._names))
