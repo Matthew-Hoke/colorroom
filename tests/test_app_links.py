@@ -275,8 +275,9 @@ def test_the_photoshop_link_draws_the_exact_preview(tmp_path):
             self.reads += 1
             return _recorded_manifest()
 
-        def preview(self, source_path, mapping, *, parts=None, work_dir=None, limit=0):
+        def preview(self, source_path, mapping, *, parts=None, work_dir=None, limit=0, area=None):
             self.drawn = (dict(mapping), parts, limit)
+            self.area = area
             picture = Path(work_dir) / "result.png"
             Image.new("RGB", (6, 4), "#E76F51").save(picture)
             return picture
@@ -294,6 +295,7 @@ def test_the_photoshop_link_draws_the_exact_preview(tmp_path):
     plan = app_links.tone_plan(_recorded_manifest(), TONE_RECIPE)
     assert picture.shape == (4, 6, 4) and tuple(picture[0, 0]) == (231, 111, 81, 255)
     assert bridge.drawn == (plan.mapping, plan.parts, app_links.EXACT_PREVIEW_LIMIT)
+    assert bridge.area is None  # no artboards: the picture is the whole document
     assert not (tmp_path / "result.png").exists() and bridge.applied == []  # the picture is read and gone; nothing exported
     link.exact_preview(request_for(source, TONE_RECIPE))
     assert bridge.reads == 1  # the exact colors are read once per file
@@ -302,7 +304,56 @@ def test_the_photoshop_link_draws_the_exact_preview(tmp_path):
     assert bridge.forgot
     link.exact_preview(request_for(source, TONE_RECIPE))
     assert bridge.reads == 2
-    assert (links["psd"].exact_pages, links["ai"].exact_pages, links["indd"].exact_pages) == ("one", "all", "")
+    assert (links["psd"].exact_pages, links["ai"].exact_pages, links["indd"].exact_pages) == ("all", "all", "")
+    with pytest.raises(BridgeError, match="could not find that artboard"):
+        link.exact_preview(dataclasses.replace(request_for(source, TONE_RECIPE), page=1))  # this file has no second page
+
+
+def test_the_photoshop_link_draws_the_artboard_on_show(tmp_path, monkeypatch):
+    """A Photoshop file with artboards (3.7): the picture is cut to the artboard the person is
+    looking at, counted the way Colorroom's own reader counts the pages."""
+    from colorroom.core import documents
+
+    opened = []
+
+    class Boards:
+        page_count = 2
+
+        def __init__(self, path):
+            opened.append(path)
+
+        def artboard_area(self, page):
+            return [(0, 0, 400, 300), (500, 50, 800, 250)][page]
+
+    class DrawingBridge(RecordedBridge):
+        def read(self, path, *, work_dir=None, preview=True, leave_open=False):
+            return _recorded_manifest()
+
+        def preview(self, source_path, mapping, *, parts=None, work_dir=None, limit=0, area=None):
+            self.areas = getattr(self, "areas", []) + [area]
+            picture = Path(work_dir) / "result.png"
+            Image.new("RGB", (6, 4), "#E76F51").save(picture)
+            return picture
+
+        def forget_previews(self):
+            pass
+
+    monkeypatch.setattr(documents, "PsdDocument", Boards)
+    bridge = DrawingBridge([])
+    link = app_links.program_links(start=False)["psd"]
+    link._factory, link.work_dir = (lambda: bridge), tmp_path
+    source = tmp_path / "boards.psd"
+    source.write_bytes(b"8BPS")
+    request = request_for(source, TONE_RECIPE)
+    link.exact_preview(request)
+    link.exact_preview(dataclasses.replace(request, page=1))
+    assert bridge.areas == [(0, 0, 400, 300), (500, 50, 800, 250)]
+    assert len(opened) == 1  # the artboards are found once per file
+    with pytest.raises(BridgeError, match="could not find that artboard"):
+        link.exact_preview(dataclasses.replace(request, page=2))
+    link.forget_previews()
+    link.exact_preview(request)
+    assert len(opened) == 2
 
 
 def test_tone_plan_explains_flat_palettes_left_out_colors_and_profiles():

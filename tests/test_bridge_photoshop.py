@@ -40,6 +40,7 @@ FIXTURES = Path(__file__).parent / "fixtures"
 PROJECT = Path(__file__).resolve().parents[1]
 ANSWER = json.loads((FIXTURES / "photoshop_read_answer.json").read_text(encoding="utf-8"))
 MAKER = FIXTURES / "photoshop_make_test_doc.jsx"
+ARTBOARD_MAKER = FIXTURES / "photoshop_make_artboard_doc.jsx"
 
 #: The colors of the test document, layer by layer (visible parts only).
 EXPECTED = {
@@ -543,6 +544,11 @@ def test_preview_tries_the_colors_on_a_temporary_copy_and_saves_nothing(monkeypa
     assert copy_file.read_bytes() == source.read_bytes()
     with pytest.raises(BridgeError, match="nothing to draw"):
         bridge.preview(source, {}, work_dir=work)
+    assert "preview_area" not in calls[-1]  # the whole document, unless an artboard is named
+    bridge.preview(source, MAPPING, work_dir=work, area=(500, 50.0, 800, 250))  # one artboard (3.7)
+    assert calls[-1]["preview_area"] == [500, 50, 800, 250]
+    with pytest.raises(BridgeError, match="could not find that artboard"):
+        bridge.preview(source, MAPPING, work_dir=work, area=(500, 50, 500, 250))
     monkeypatch.setattr(bridge, "run_script", lambda script, args=None, *, start=None: fake(script, {**args, "no_picture": True}))
     with pytest.raises(BridgeError, match="could not draw"):
         bridge.preview(source, MAPPING, work_dir=work)
@@ -861,5 +867,44 @@ def test_live_preview_is_the_export_and_saves_nothing(live):
     saved = bridge.read(save_as, work_dir=work)
     assert np.array_equal(drawn, np.asarray(Image.open(saved.preview).convert("RGB")))
     assert not np.array_equal(drawn, np.asarray(Image.open(bridge.read(document, work_dir=work).preview).convert("RGB")))  # and it is not the original
+    bridge.forget_previews()
+    assert not list(work.glob("*colorroom-try*"))
+
+
+@pytest.mark.photoshop
+def test_live_preview_of_each_artboard_is_the_export(live):
+    """A Photoshop file with artboards (3.7): the picture Photoshop draws of each artboard is,
+    pixel for pixel, that artboard in the file an export saves; Photoshop and Colorroom's own
+    reader agree on where each artboard is."""
+    from colorroom.core import app_links, documents
+    from colorroom.core.file_export import Recipe
+
+    bridge, _, work = live
+    for old in LIVE.glob("ps-artboard-test*"):
+        old.unlink()
+    document = LIVE / "ps-artboard-test.psd"
+    bridge.run_script(ARTBOARD_MAKER, {"path": str(document).replace("\\", "/")})
+    original = file_hash(document)
+    boards = documents.PsdDocument(str(document))
+    assert boards.page_names == ["Artboard 1 · Poster", "Artboard 2 · Card"]
+    areas = [boards.artboard_area(page) for page in range(boards.page_count)]
+    assert areas == [(0, 0, 400, 300), (500, 50, 800, 250)]
+    recipe = Recipe(["#F1FAEE", "#E63946", "#1D3557"], ["#F4EBD0", "#2A9D8F", "#3A0CA3"])
+    plan = app_links.tone_plan(bridge.read(document, work_dir=work, preview=False), recipe)
+    drawn = []
+    for area in areas:
+        picture = bridge.preview(document, plan.mapping, parts=plan.parts, work_dir=work, area=area)
+        drawn.append(np.asarray(Image.open(picture).convert("RGB")).copy())
+    assert [picture.shape[:2] for picture in drawn] == [(300, 400), (200, 300)]
+    assert tuple(drawn[0][2, 2]) == (0xF4, 0xEB, 0xD0) and tuple(drawn[1][2, 2]) == (0x3A, 0x0C, 0xA3)  # each paper, recolored
+    assert tuple(drawn[0][100, 300]) == (0x33, 0x66, 0xCC)  # the pixel layer is as it was
+    small = bridge.preview(document, plan.mapping, parts=plan.parts, work_dir=work, limit=150, area=areas[1])
+    assert Image.open(small).size == (150, 100)
+    assert file_hash(document) == original
+    report = bridge.apply(document, plan.mapping, LIVE / "ps-artboard-test - Colorroom A.psd", parts=plan.parts)
+    assert report.ok, report.summary()
+    whole = np.asarray(Image.open(bridge.read(report.saved, work_dir=work).preview).convert("RGB"))
+    for (left, top, right, bottom), picture in zip(areas, drawn, strict=True):
+        assert np.array_equal(whole[top:bottom, left:right], picture)
     bridge.forget_previews()
     assert not list(work.glob("*colorroom-try*"))

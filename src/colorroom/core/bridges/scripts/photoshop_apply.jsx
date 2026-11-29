@@ -15,6 +15,7 @@
 //                   the new color of every part that changes; other parts the read found stay),
 //            preview: "C:/.../name.colorroom-try.png"  (optional: also save a picture of the result),
 //            preview_limit: 1100  (optional: the picture's longest side, in pixels),
+//            preview_area: [left, top, right, bottom]  (optional: one artboard, in the document's pixels),
 //            save: false  (optional: try the colors for the picture and save nothing) }
 // Returns { before, changes, skipped, errors, saved }.
 
@@ -216,7 +217,7 @@ CR.run(function (args) {
         };
         doc.suspendHistory("Colorroom colors", "CR.applyAll()");
         if (args.preview) {  // the picture of the result, as Photoshop draws it
-            CR.savePreview(doc, args.preview, args.preview_limit || 0);
+            CR.savePreview(doc, args.preview, args.preview_limit || 0, args.preview_area || null);
         }
         if (args.save !== false) {  // save: false tries the colors and saves nothing
             doc.save();

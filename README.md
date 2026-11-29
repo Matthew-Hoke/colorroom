@@ -17,7 +17,7 @@ internet.
 
 ![Colorroom FABLE showing an image, its palette and the shade inspector](docs/screenshots/03-inspect-swatch.png)
 
-**Status:** version 3.6, for Windows. macOS support is planned. What works, the known limits
+**Status:** version 3.7, for Windows. macOS support is planned. What works, the known limits
 and what comes next are in [ROADMAP.md](ROADMAP.md). The original browser version,
 Colorroom 1.7, is still here: download [`legacy/index.html`](legacy/index.html) and open it in
 a browser.
@@ -73,8 +73,8 @@ ready for real work. **Library** keeps the palettes you want to come back to, in
 - **Show exact preview** (Photoshop and Illustrator files, with the program installed): the
   program tries your colors on a temporary copy and sends back the picture, so the preview is
   what the export will be. Nothing is saved. Once you have asked, it follows every change you
-  make; Colorroom's own quick picture shows for the few seconds the program needs. Illustrator
-  draws each artboard; Photoshop files with several artboards only have the quick preview for now.
+  make; Colorroom's own quick picture shows for the few seconds the program needs. Both
+  programs draw the artboard you are looking at.
 - **Before / After / Greyscale** (or the `\` key for Before and After) compares with the
   original without losing your choices. Greyscale shows your design in gray, each color at its
   own lightness, with photos left out; **Export greyscale copy…** saves that as a file to test
@@ -304,6 +304,13 @@ To report a security problem, see [SECURITY.md](SECURITY.md).
 ## License
 
 MIT. See [LICENSE](LICENSE).
+
+## What is new in 3.7
+
+- **Exact preview for Photoshop files with artboards.** **Show exact preview** now works for
+  every artboard of a `.psd` or `.psb`: Photoshop makes the export's changes on a temporary
+  copy, draws the artboard you are looking at and saves nothing. Change the artboard and the
+  picture follows.
 
 ## What is new in 3.6
 

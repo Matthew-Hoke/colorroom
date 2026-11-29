@@ -379,7 +379,36 @@ class _IllustratorLink(ProgramLink):
 class _PhotoshopLink(ProgramLink):
     """Photoshop goes tone first: see `tone_plan`."""
 
-    exact_pages = "one"  # the picture is the whole document; artboards are not cut out yet
+    exact_pages = "all"  # each artboard is a page of the file: Photoshop cuts it out of its picture
+    _areas_key: tuple = ()
+    _areas: Optional[list] = None
+
+    def _artboard_area(self, source_path, page: int) -> Optional[tuple]:
+        """Where artboard `page` sits in the document (left, top, right, bottom, in pixels), or
+        None when the file has no artboards. Read from the file once and kept until it changes.
+
+        The pages are counted exactly as `documents.PsdDocument` counts them, so the picture is
+        of the artboard the person is looking at."""
+        from .bridges import BridgeError
+        from .documents import DocumentError, PsdDocument
+
+        source = Path(source_path).resolve()
+        facts = source.stat()
+        key = (str(source), facts.st_size, facts.st_mtime_ns)
+        if self._areas_key != key or self._areas is None:
+            try:
+                document = PsdDocument(str(source))
+                self._areas = [document.artboard_area(n) for n in range(document.page_count)]
+            except DocumentError:
+                self._areas = []  # Colorroom cannot read it itself: only the whole document can be drawn
+            self._areas_key = key
+        if not self._areas:
+            if page:
+                raise BridgeError("Colorroom could not find that artboard in the file, so Photoshop was not asked to draw it.", code="area")
+            return None
+        if not 0 <= page < len(self._areas):
+            raise BridgeError("Colorroom could not find that artboard in the file, so Photoshop was not asked to draw it.", code="area")
+        return self._areas[page]
 
     def _write(self, request, manifest, name: str, tell):
         plan = tone_plan(manifest, request.recipe, getattr(request, "palette", None))
@@ -395,11 +424,16 @@ class _PhotoshopLink(ProgramLink):
 
     def _draw(self, request, manifest) -> Optional[Path]:
         """Photoshop makes the export's own changes (`tone_plan`) on a temporary copy and saves
-        a picture of the whole document."""
+        a picture of the whole document, or of the artboard on show."""
         plan = tone_plan(manifest, request.recipe, getattr(request, "palette", None))
         if plan.empty:
             return None
-        return self.bridge().preview(request.source_path, plan.mapping, parts=plan.parts, work_dir=self.work_dir, limit=EXACT_PREVIEW_LIMIT)
+        area = self._artboard_area(request.source_path, int(getattr(request, "page", 0) or 0))
+        return self.bridge().preview(request.source_path, plan.mapping, parts=plan.parts, work_dir=self.work_dir, limit=EXACT_PREVIEW_LIMIT, area=area)
+
+    def forget_previews(self) -> None:
+        self._areas_key, self._areas = (), None
+        super().forget_previews()
 
 
 class _InDesignLink(ProgramLink):

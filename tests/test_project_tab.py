@@ -395,7 +395,8 @@ def test_photoshop_draws_the_exact_preview_when_asked(app, window, tmp_path, mon
 
 
 def test_which_pages_a_program_can_draw_decides_the_exact_preview(app, window, tmp_path):
-    """Illustrator draws any artboard (`exact_pages` "all"); Photoshop only files of one page."""
+    """Illustrator and Photoshop draw any artboard (`exact_pages` "all"); a program that says
+    "one" draws only files of one page."""
     from make_pdf import BRAND_GUIDE, write_pdf
 
     project = window.project
@@ -430,7 +431,7 @@ def test_which_pages_a_program_can_draw_decides_the_exact_preview(app, window, t
     assert not project.exact_showing()
     wait_for(app, lambda: not project.is_drawing())
     assert drawn == [0, 1] and project.exact_showing()
-    link.exact_pages = "one"  # as Photoshop: several pages, no exact preview
+    link.exact_pages = "one"  # a program that draws whole files only: several pages, no exact preview
     project.show_page(0)
     settle(app, 0.7)
     assert not project.exact_possible() and not project.exact_button.isVisibleTo(window) and drawn == [0, 1]

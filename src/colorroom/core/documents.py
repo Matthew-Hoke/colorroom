@@ -438,6 +438,16 @@ class PsdDocument(Document):
             return tuple(self._artboards[page].bbox)
         return (0, 0, *self._psd.size)
 
+    def artboard_area(self, page: int) -> Optional[tuple[int, int, int, int]]:
+        """(left, top, right, bottom) of artboard `page` in the file's own pixels, as Photoshop
+        counts them; None for a file without artboards (the page is the whole document)."""
+        if not self._artboards:
+            return None
+        if not 0 <= page < len(self._artboards):
+            raise DocumentError("That artboard could not be found in the file.")
+        left, top, right, bottom = (int(value) for value in self._artboards[page].bbox)
+        return (left, top, right, bottom)
+
     def _full(self, page: int) -> np.ndarray:
         if page in self._cache:
             return self._cache[page]

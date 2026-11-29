@@ -27,7 +27,7 @@ import sys
 import tempfile
 import threading
 from pathlib import Path
-from typing import Mapping, Optional
+from typing import Mapping, Optional, Sequence
 
 from ..colorspace import normalize_hex
 from ..manifest import MANIFEST_SUFFIX, PREVIEW_SUFFIX, Manifest, parse_manifest
@@ -531,12 +531,15 @@ class PhotoshopBridge(Bridge):
         limit: int = 0,
         change_hidden: bool = True,
         change_locked: bool = False,
+        area: Optional[Sequence[int]] = None,
     ) -> Path:
         """A picture of what `apply` would save, drawn by Photoshop; nothing is saved.
 
         Photoshop opens a copy kept in `work_dir` (never the original), makes the same changes
         `apply` makes, saves the picture as a PNG (longest side at most `limit` pixels, 0 for
-        full size) and closes the copy without saving it. The copy is kept for the next
+        full size) and closes the copy without saving it. `area` (left, top, right, bottom in
+        the document's pixels) cuts one artboard out of the picture; without it the picture is
+        the whole document. The copy is kept for the next
         picture and made again when the original changed; `forget_previews` deletes it.
         Returns the PNG's path; the caller deletes it after reading.
         """
@@ -571,6 +574,11 @@ class PhotoshopBridge(Bridge):
         }
         if by_part:
             job["parts"] = by_part
+        if area is not None:
+            box = [int(round(float(value))) for value in area]
+            if len(box) != 4 or box[2] <= box[0] or box[3] <= box[1]:
+                raise BridgeError("Colorroom could not find that artboard in the file.", code="area")
+            job["preview_area"] = box
         raw = self.run_script("photoshop_apply.jsx", job)
         if raw.get("saved") or not picture.is_file():
             raise BridgeError("Photoshop could not draw the picture of the result.", code="preview")

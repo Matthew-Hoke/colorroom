@@ -37,8 +37,9 @@ class ExactPreview(_Base):
 
     def exact_possible(self) -> bool:
         """True when the program that writes the export can also draw its picture
-        (`ProgramLink.exact_pages`): Photoshop for a file of one page, Illustrator for any
-        artboard. A link without `exact_pages` that has `exact_preview` draws single pages."""
+        (`ProgramLink.exact_pages`): Photoshop and Illustrator for any artboard ("all"); a
+        link that says "one", or has `exact_preview` without `exact_pages`, draws only files
+        of a single page."""
         link = self.app_link()
         if link is None or not callable(getattr(link, "exact_preview", None)) or self._layers is None or not self._upload_path:
             return False

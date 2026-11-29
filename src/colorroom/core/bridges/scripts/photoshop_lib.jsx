@@ -757,12 +757,24 @@ CR.open = function (path) {
 };
 
 // A flattened picture of what the document shows, as PNG. Works on a merged duplicate,
-// never on the document itself.
-CR.savePreview = function (doc, path, limit) {
-    var copy, options, width, height, longest;
+// never on the document itself. `area` ([left, top, right, bottom] in the document's pixels,
+// optional) cuts one artboard out of the picture.
+CR.savePreview = function (doc, path, limit, area) {
+    var copy, options, width, height, longest, box;
     app.activeDocument = doc;
     copy = doc.duplicate("Colorroom preview", true);
     try {
+        if (area && area.length === 4) {
+            width = copy.width.as("px");
+            height = copy.height.as("px");
+            box = [
+                Math.max(0, Math.min(width - 1, Math.round(area[0]))), Math.max(0, Math.min(height - 1, Math.round(area[1]))),
+                Math.max(1, Math.min(width, Math.round(area[2]))), Math.max(1, Math.min(height, Math.round(area[3])))
+            ];
+            if (box[2] > box[0] && box[3] > box[1] && (box[0] > 0 || box[1] > 0 || box[2] < width || box[3] < height)) {
+                copy.crop([new UnitValue(box[0], "px"), new UnitValue(box[1], "px"), new UnitValue(box[2], "px"), new UnitValue(box[3], "px")]);
+            }
+        }
         if (copy.mode !== DocumentMode.RGB) {
             if (copy.mode === DocumentMode.BITMAP) {
                 copy.changeMode(ChangeMode.GRAYSCALE);
